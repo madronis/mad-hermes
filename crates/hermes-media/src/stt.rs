@@ -3,12 +3,17 @@
 //!
 //! TinyASR (`hermes-asr`) is the default on-device engine: one static program
 //! run once per clip, with a small language detector choosing which per-language
-//! model pack to load. Whisper remains available by choosing a Whisper size or a
-//! language TinyASR cannot write. The OpenAI transport manually frames a bounded
-//! `multipart/form-data` body (the workspace uses an intentionally small
-//! `reqwest` feature set) and accepts only JSON transcripts. The command
-//! transport receives a temporary audio path through an argv template, runs with
-//! a cleared environment, and captures bounded UTF-8 standard output.
+//! model pack to load. `stt.language` may name several languages with commas:
+//! TinyASR judges a clip among them, while an engine that takes one code forces
+//! it only when exactly one language is named. Whisper remains available by
+//! choosing a Whisper size or a language TinyASR cannot write. The OpenAI
+//! transport manually frames a bounded `multipart/form-data` body (the workspace
+//! uses an intentionally small `reqwest` feature set) and accepts only JSON
+//! transcripts. A quiet WAV bound for a cloud engine has its pauses collapsed at
+//! a threshold that follows the recording's own gated loudness, so a soft voice
+//! is not cut out. The command transport receives a temporary audio path through
+//! an argv template, runs with a cleared environment, and captures bounded UTF-8
+//! standard output.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -49,6 +54,29 @@ const MAX_STT_RESPONSE_BYTES: usize = MAX_TRANSCRIPT_BYTES * 2 + 64 * 1024;
 
 /// Request deadline for remote STT providers.
 const STT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Cloud silence-trim threshold in dBFS; audio below this level is silence.
+pub const CLOUD_TRIM_THRESHOLD_DB_DEFAULT: f64 = -40.0;
+
+/// Loudness of a normal recording in dBFS, which the default threshold is
+/// meant for. A quieter recording drops the threshold by as much as it is
+/// quieter than this, so its words are not cut out as silence.
+pub const CLOUD_TRIM_NORMAL_LOUDNESS_DBFS: f64 = -20.0;
+
+/// Pause kept when an interior silence is collapsed for a cloud upload.
+pub const CLOUD_TRIM_KEEP_MS_DEFAULT: u32 = 300;
+
+/// Use the trimmed copy only when it is at least this much shorter.
+const CLOUD_TRIM_MIN_SAVING: f64 = 0.10;
+
+/// Never upload a trimmed clip shorter than this; pauses alone are not speech.
+const CLOUD_TRIM_MIN_RESULT_SECONDS: f64 = 0.3;
+
+/// Frames quieter than this are pauses, not part of the loudness estimate.
+const CLOUD_LOUDNESS_FLOOR_DBFS: f64 = -70.0;
+
+/// Level of a full-scale PCM16 sample.
+const PCM16_FULL_SCALE: f64 = 32_768.0;
 
 /// Default OpenAI transcription model.
 const OPENAI_DEFAULT_MODEL: &str = "whisper-1";
@@ -136,6 +164,13 @@ const LANGUAGE_ALIASES: &[(&str, &str)] = &[
 
 /// Script or region subtags that select Traditional Chinese.
 const TRADITIONAL_CHINESE: &[&str] = &["hant", "tw", "hk", "mo"];
+
+/// Languages one `stt.language` setting or request may name.
+pub const MAX_STT_LANGUAGES: usize = 16;
+
+/// OpenAI transcription models that take a `languages` list, one code per
+/// item, instead of a single `language`.
+pub const OPENAI_LANGUAGE_LIST_MODELS: &[&str] = &["gpt-transcribe", "gpt-live-transcribe"];
 
 /// Parts in the longest language code the pack table names (`uz-Latin-Russian`).
 ///
@@ -261,6 +296,57 @@ pub fn language_code(value: &str) -> Option<&'static str> {
         return Some("sr_latn");
     }
     canonical_language(base)
+}
+
+/// Every language a comma-separated hint names, trimmed and deduplicated in
+/// the order written. `"en, ko"` names two languages for someone who speaks
+/// both; an empty hint names none.
+#[must_use]
+pub fn language_codes(hint: &str) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    for part in hint.split(',') {
+        let code = part.trim();
+        if !code.is_empty() && !codes.iter().any(|known| known.as_str() == code) {
+            codes.push(code.to_owned());
+        }
+    }
+    codes
+}
+
+/// The one language to force on an engine that takes a single code, or `None`
+/// when none or several are named so the engine detects instead.
+#[must_use]
+pub fn single_language(hint: &str) -> Option<String> {
+    let mut codes = language_codes(hint);
+    if codes.len() == 1 { codes.pop() } else { None }
+}
+
+/// The request fields carrying a language hint to an OpenAI transcription
+/// model, keyed by field name.
+///
+/// `gpt-transcribe` and `gpt-live-transcribe` take a `languages` array with
+/// one normalized ISO code per item; every other model takes one `language`.
+/// An empty map means the request carries no hint and the engine detects.
+#[must_use]
+pub fn openai_language_fields(model: &str, language: &str) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if OPENAI_LANGUAGE_LIST_MODELS
+        .iter()
+        .any(|listed| listed.eq_ignore_ascii_case(model.trim()))
+    {
+        let codes: Vec<Value> = language_codes(language)
+            .into_iter()
+            .filter_map(|code| iso_language(&code).map(Value::String))
+            .collect();
+        if !codes.is_empty() {
+            fields.insert("languages".to_owned(), Value::Array(codes));
+        }
+        return fields;
+    }
+    if let Some(code) = single_language(language).and_then(|code| iso_language(&code)) {
+        fields.insert("language".to_owned(), Value::String(code));
+    }
+    fields
 }
 
 /// Canonical TinyASR language code for a written code, when a pack covers it.
@@ -887,7 +973,16 @@ impl SttSettings {
             .then(|| shared.to_owned())
     }
 
-    /// Can TinyASR write this language (or the configured one when `language` is absent)?
+    /// Every language the configured hint names, as written. `stt.language:
+    /// "en, ko"` names two for someone who speaks both.
+    #[must_use]
+    pub fn language_codes(&self) -> Vec<String> {
+        self.pinned_language()
+            .map_or_else(Vec::new, |hint| language_codes(&hint))
+    }
+
+    /// Can TinyASR write every language in this hint (or the configured one
+    /// when `language` is absent)?
     #[must_use]
     pub fn covers(&self, language: Option<&str>) -> bool {
         let pinned = match language
@@ -897,7 +992,11 @@ impl SttSettings {
             Some(language) => Some(language.to_owned()),
             None => self.pinned_language(),
         };
-        pinned.is_none_or(|language| language_code(&language).is_some())
+        pinned.is_none_or(|languages| {
+            language_codes(&languages)
+                .iter()
+                .all(|language| language_code(language).is_some())
+        })
     }
 
     /// Is TinyASR the engine for this config?
@@ -965,9 +1064,11 @@ impl SttSettings {
             || (legacy_base_default && model == DEFAULT_WHISPER_MODEL);
         let pinned = self.pinned_language();
         !chosen
-            || pinned
-                .as_deref()
-                .is_some_and(|language| language_code(language).is_none())
+            || pinned.is_some_and(|languages| {
+                !language_codes(&languages)
+                    .iter()
+                    .all(|language| language_code(language).is_some())
+            })
     }
 
     /// May the action path install the local engine here?
@@ -1630,6 +1731,11 @@ pub enum SpeechPresence {
 /// Seconds of speech below which a clip is judged only among known languages.
 const TINYASR_SHORT_SPEECH_SECONDS: f64 = 3.0;
 
+/// How sure the detector must be of another language on a short clip when
+/// only English is known. Unsure answers were wrong far more often than clear
+/// ones, so they keep the user's own language.
+const TINYASR_SHORT_PROBABILITY: f64 = 0.7;
+
 /// Seconds of clear speech required before a detected language is remembered.
 const TINYASR_LEARN_SPEECH_SECONDS: f64 = 5.0;
 
@@ -2083,7 +2189,31 @@ impl TinyAsrProvider {
 
     /// Resolve the installed engine and the model directory for one home.
     pub fn from_home(home: &HermesHome) -> HermesResult<Self> {
-        let engine = find_tinyasr_engine().ok_or_else(|| {
+        Self::for_engine(home, find_tinyasr_engine())
+    }
+
+    /// The engine installed for `home`, when it can answer without fetching
+    /// anything.
+    ///
+    /// Only files already on disk count: the engine is located, never
+    /// installed, and its voice-activity and language-detector models have to
+    /// be present. The answer refuses to download a missing model, so a second
+    /// opinion costs no network traffic. A missing engine, or a missing model,
+    /// answers `None`.
+    #[must_use]
+    pub fn installed_for(home: &HermesHome) -> Option<Self> {
+        Self::installed_at(home, find_tinyasr_engine())
+    }
+
+    /// [`Self::installed_for`] over an explicitly located engine.
+    fn installed_at(home: &HermesHome, engine: Option<PathBuf>) -> Option<Self> {
+        let provider = Self::for_engine(home, engine).ok()?.with_downloads(false);
+        provider.available().then_some(provider)
+    }
+
+    /// [`Self::from_home`] over an explicitly located engine.
+    fn for_engine(home: &HermesHome, engine: Option<PathBuf>) -> HermesResult<Self> {
+        let engine = engine.ok_or_else(|| {
             HermesError::Config(
                 "TinyASR is not installed on this machine; run `hermes tools` to set up local transcription"
                     .to_owned(),
@@ -2210,15 +2340,24 @@ impl TinyAsrProvider {
                 missing.push(name.to_owned());
             }
         }
-        let pinned = self.settings.pinned_language();
-        let language = pinned
-            .as_deref()
-            .and_then(language_code)
-            .unwrap_or_else(|| self.home_language());
-        if let Some(pack) = tinyasr_pack_file(language)
-            && !self.models_dir.join(pack.as_str()).is_file()
-        {
-            missing.push(pack);
+        let named = Self::named_languages(self.settings.pinned_language().as_deref());
+        let languages = if named.is_empty() {
+            vec![self.home_language()]
+        } else {
+            named
+        };
+        let mut packs: Vec<String> = Vec::new();
+        for language in languages {
+            if let Some(pack) = tinyasr_pack_file(language)
+                && !packs.contains(&pack)
+            {
+                packs.push(pack);
+            }
+        }
+        for pack in packs {
+            if !self.models_dir.join(pack.as_str()).is_file() {
+                missing.push(pack);
+            }
         }
         if missing.is_empty() {
             return warm_report("local", true, "cached", None, elapsed_ms(started));
@@ -2233,6 +2372,22 @@ impl TinyAsrProvider {
             )),
             elapsed_ms(started),
         )
+    }
+
+    /// TinyASR's codes for the languages in `hint`, none when it should
+    /// detect any. A language TinyASR cannot write is left out, so a mixed
+    /// hint still runs the packs it can.
+    fn named_languages(hint: Option<&str>) -> Vec<&'static str> {
+        let mut named = Vec::new();
+        for part in language_codes(hint.unwrap_or_default()) {
+            if let Some(code) = language_code(&part) {
+                let code = normalize_arabic(code);
+                if !named.contains(&code) {
+                    named.push(code);
+                }
+            }
+        }
+        named
     }
 
     /// Transcribe a live-preview partial without downloading a model.
@@ -2546,46 +2701,61 @@ impl TinyAsrProvider {
         self.speech_in(&wav, AudioFormat::Wav).await
     }
 
-    /// Choose the language a clip is in and whether it was clear enough to remember.
+    /// Choose the language a clip is in and whether it was clear enough to
+    /// remember. Only `named` languages are candidates when the user set
+    /// some; otherwise the detector may answer any language it covers.
     async fn choose_language(
         &self,
         pcm: &[u8],
         seconds: f64,
+        named: &[&'static str],
     ) -> HermesResult<(&'static str, bool)> {
-        let found = self
-            .detect(pcm, seconds, &self.detectable_languages())
-            .await?;
-        let speech = found.get("speech").and_then(Value::as_f64).unwrap_or(0.0);
-        if speech < TINYASR_SHORT_SPEECH_SECONDS {
+        let candidates = if named.is_empty() {
+            self.detectable_languages()
+        } else {
+            named.to_vec()
+        };
+        let mut found = self.detect(pcm, seconds, &candidates).await?;
+        let mut speech = found.get("speech").and_then(Value::as_f64).unwrap_or(0.0);
+        if speech < TINYASR_SHORT_SPEECH_SECONDS && named.is_empty() {
             let known = self.known_languages();
-            if known.len() == 1 {
-                return Ok((
-                    known
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| self.home_language()),
-                    false,
-                ));
-            }
-            let detected = self.detect(pcm, seconds, &known).await?;
-            return Ok((
-                detected
+            if known.len() > 1 {
+                found = self.detect(pcm, seconds, &known).await?;
+                speech = found.get("speech").and_then(Value::as_f64).unwrap_or(0.0);
+            } else if let Some(only) = known.first().copied() {
+                let detected = found
                     .get("language")
                     .and_then(Value::as_str)
-                    .and_then(language_code)
-                    .unwrap_or_else(|| self.home_language()),
-                false,
-            ));
+                    .and_then(language_code);
+                let probability = found.get("p").and_then(Value::as_f64).unwrap_or(0.0);
+                if detected.is_none() || probability < TINYASR_SHORT_PROBABILITY {
+                    return Ok((only, false));
+                }
+            }
         }
-        let language = found
+        let probability = found.get("p").and_then(Value::as_f64).unwrap_or(0.0);
+        let Some(language) = found
             .get("language")
             .and_then(Value::as_str)
             .and_then(language_code)
-            .unwrap_or_else(|| self.home_language());
-        let probability = found.get("p").and_then(Value::as_f64).unwrap_or(0.0);
-        let clear =
-            speech >= TINYASR_LEARN_SPEECH_SECONDS && probability >= TINYASR_LEARN_PROBABILITY;
+        else {
+            return Ok((self.fallback_language(named), false));
+        };
+        let clear = named.is_empty()
+            && speech >= TINYASR_LEARN_SPEECH_SECONDS
+            && probability >= TINYASR_LEARN_PROBABILITY;
         Ok((language, clear))
+    }
+
+    /// The language to use when the detector chose none: the user's own when
+    /// it is among the named ones, else the first named language.
+    fn fallback_language(&self, named: &[&'static str]) -> &'static str {
+        let home = self.home_language();
+        if named.is_empty() || named.contains(&home) {
+            home
+        } else {
+            named.first().copied().unwrap_or(home)
+        }
     }
 
     /// Languages a short clip is judged among: English, home, and recently spoken.
@@ -2695,6 +2865,130 @@ fn pcm_seconds(bytes: usize) -> f64 {
     bytes as f64 / TINYASR_PCM_BYTES_PER_SECOND as f64
 }
 
+/// Gated loudness of the spoken parts of a mono PCM16 clip, in dBFS.
+///
+/// Pauses and frames below `CLOUD_LOUDNESS_FLOOR_DBFS` are left out of the
+/// energy average. One loud bump sets that average alone, so the answer is the
+/// lower of it and the level three quarters of the sounding frames stay under:
+/// a door slam cannot make a quiet voice measure loud and lose its words to a
+/// silence trim. `None` when no frame holds sound.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn recording_loudness(samples: &[i16], sample_rate: u32) -> Option<f64> {
+    if samples.is_empty() || sample_rate == 0 {
+        return None;
+    }
+    let window = usize::try_from(sample_rate / 100).map_or(1, |window| window.max(1));
+    let mut levels = Vec::new();
+    let mut energy = 0.0_f64;
+    let mut counted = 0_usize;
+    for frame in samples.chunks(window) {
+        let sum_squares: f64 = frame
+            .iter()
+            .map(|sample| {
+                let value = f64::from(*sample);
+                value * value
+            })
+            .sum();
+        let rms = (sum_squares / frame.len() as f64).sqrt();
+        let level = 20.0 * (rms / PCM16_FULL_SCALE).log10();
+        if level.is_finite() && level > CLOUD_LOUDNESS_FLOOR_DBFS {
+            levels.push(level);
+            energy += rms * rms;
+            counted += 1;
+        }
+    }
+    if levels.is_empty() || counted == 0 {
+        return None;
+    }
+    levels.sort_by(f64::total_cmp);
+    let percentile = levels
+        .get(levels.len() * 3 / 4)
+        .copied()
+        .filter(|level| level.is_finite())?;
+    let mean_square = energy / counted as f64;
+    let integrated = 10.0 * (mean_square / (PCM16_FULL_SCALE * PCM16_FULL_SCALE)).log10();
+    integrated.is_finite().then(|| integrated.min(percentile))
+}
+
+/// The silence threshold a cloud trim should use for one clip.
+///
+/// A normal recording keeps `base_threshold_db`. A quieter one drops the
+/// threshold by as much as it is quieter than
+/// [`CLOUD_TRIM_NORMAL_LOUDNESS_DBFS`], so its words no longer sit under the
+/// threshold and survive the trim. An unknown loudness keeps the base.
+#[must_use]
+pub fn cloud_trim_threshold_db(base_threshold_db: f64, loudness_dbfs: Option<f64>) -> f64 {
+    let adjustment = loudness_dbfs
+        .filter(|level| level.is_finite())
+        .map_or(0.0, |level| {
+            (level - CLOUD_TRIM_NORMAL_LOUDNESS_DBFS).min(0.0)
+        });
+    base_threshold_db + adjustment
+}
+
+/// Collapse leading, trailing, and interior silence in mono PCM16 audio.
+///
+/// Leading and trailing silence is removed and every interior pause longer
+/// than `keep_ms` is shortened to it, keeping the words on both sides whole.
+/// `None` when nobody spoke, when the copy saves under ten percent, or when it
+/// would be shorter than `CLOUD_TRIM_MIN_RESULT_SECONDS`: a clip of kept
+/// pauses alone must never upload as speech.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn trim_silence_for_cloud_stt(
+    samples: &[i16],
+    sample_rate: u32,
+    threshold_db: f64,
+    keep_ms: u32,
+) -> Option<Vec<i16>> {
+    if samples.is_empty() || sample_rate == 0 || !threshold_db.is_finite() {
+        return None;
+    }
+    let rate = usize::try_from(sample_rate).ok()?;
+    let window = (rate / 100).max(1);
+    let keep = usize::try_from(keep_ms).ok()?.saturating_mul(rate) / 1000;
+    let amplitude = PCM16_FULL_SCALE * 10_f64.powf(threshold_db / 20.0);
+    let frames: Vec<bool> = samples
+        .chunks(window)
+        .map(|frame| {
+            frame
+                .iter()
+                .any(|sample| f64::from(sample.unsigned_abs()) > amplitude)
+        })
+        .collect();
+
+    let mut trimmed = Vec::with_capacity(samples.len());
+    let mut previous_end = None;
+    let mut frame = 0_usize;
+    while frame < frames.len() {
+        if !frames[frame] {
+            frame += 1;
+            continue;
+        }
+        let start_frame = frame;
+        while frame < frames.len() && frames[frame] {
+            frame += 1;
+        }
+        let start = start_frame.saturating_mul(window).min(samples.len());
+        let end = frame.saturating_mul(window).min(samples.len());
+        if let Some(previous_end) = previous_end {
+            let gap = start.saturating_sub(previous_end);
+            let retained = keep.min(gap);
+            trimmed.extend_from_slice(&samples[start - retained..start]);
+        }
+        trimmed.extend_from_slice(&samples[start..end]);
+        previous_end = Some(end);
+    }
+
+    let result_seconds = trimmed.len() as f64 / rate as f64;
+    if result_seconds < CLOUD_TRIM_MIN_RESULT_SECONDS {
+        return None;
+    }
+    let saving = 1.0 - trimmed.len() as f64 / samples.len() as f64;
+    (saving >= CLOUD_TRIM_MIN_SAVING).then_some(trimmed)
+}
+
 /// Threads the engine may use for one clip.
 fn engine_threads() -> usize {
     std::thread::available_parallelism()
@@ -2713,6 +3007,39 @@ fn guard_transcription_silence(mut response: SttResponse, model: Option<&str>) -
         response.text = String::new();
     }
     response
+}
+
+/// Give an empty cloud transcript one local TinyASR second opinion.
+///
+/// A configured remote engine can miss a quiet or unusual voice note while
+/// TinyASR, which is already installed, still hears words. Only TinyASR is
+/// tried, only after a non-TinyASR response with no text, and only through
+/// [`TinyAsrProvider::transcribe_preview`], which never downloads a model or
+/// contacts a cloud service. Any unavailable engine or failed attempt leaves
+/// the original empty answer in place.
+pub async fn tinyasr_second_opinion(
+    request: &SttRequest,
+    first: &SttResponse,
+    tinyasr: Option<&TinyAsrProvider>,
+) -> Option<SttResponse> {
+    if !first.text.trim().is_empty() || first.provider.eq_ignore_ascii_case(TINYASR_MODEL) {
+        return None;
+    }
+    let tinyasr = tinyasr.filter(|provider| provider.available())?;
+    let mut request = request.clone();
+    request.model = Some(TINYASR_MODEL.to_owned());
+    let response = match tinyasr.transcribe_preview(&request).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!(%error, "TinyASR second opinion skipped");
+            return None;
+        }
+    };
+    if response.text.trim().is_empty() {
+        None
+    } else {
+        Some(response)
+    }
 }
 
 #[async_trait]
@@ -2748,14 +3075,19 @@ impl SttProvider for TinyAsrProvider {
             .as_deref()
             .map(str::trim)
             .filter(|language| !language.is_empty() && !language.eq_ignore_ascii_case("auto"));
-        let fixed = configured
+        let hint = configured
             .map(str::to_owned)
             .or_else(|| self.settings.pinned_language());
-        let fixed = fixed.as_deref().and_then(language_code);
+        let named = Self::named_languages(hint.as_deref());
+        let fixed = if named.len() == 1 {
+            named.first().copied()
+        } else {
+            None
+        };
         let had_fixed = fixed.is_some();
         let (mut language, clear) = match fixed {
             Some(code) => (code, false),
-            None => self.choose_language(&pcm, seconds).await?,
+            None => self.choose_language(&pcm, seconds, &named).await?,
         };
         let prompt = request
             .prompt
@@ -2774,8 +3106,9 @@ impl SttProvider for TinyAsrProvider {
         let mut text = self
             .write(&pcm, seconds, language, prompt.as_deref())
             .await?;
-        if text.is_empty() && !had_fixed && language != self.home_language() {
-            language = self.home_language();
+        let fallback = self.fallback_language(&named);
+        if text.is_empty() && !had_fixed && language != fallback {
+            language = fallback;
             text = self
                 .write(&pcm, seconds, language, prompt.as_deref())
                 .await?;
@@ -2836,16 +3169,8 @@ impl SttRequest {
     pub fn validate(&self) -> HermesResult<()> {
         ensure_audio_size(self.audio.len())?;
         validate_label("STT model", self.model.as_deref())?;
-        if let Some(language) = self.language.as_deref()
-            && (language.is_empty()
-                || language.len() > 32
-                || !language.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-                }))
-        {
-            return Err(HermesError::Validation(
-                "STT language must be 1-32 alphanumeric, '-' or '_' characters".to_owned(),
-            ));
+        if let Some(language) = self.language.as_deref() {
+            validate_language_hint(language)?;
         }
         if let Some(prompt) = self.prompt.as_deref() {
             if prompt.contains('\0') {
@@ -2878,6 +3203,30 @@ impl Default for SttRequest {
     fn default() -> Self {
         Self::new(Vec::new(), AudioFormat::Wav)
     }
+}
+
+/// Reject a language hint that names no usable code or too many codes.
+///
+/// Each comma-separated item is one language, so `"en, ko"` is accepted while
+/// a bare separator, an oversized code, or a control character is refused.
+fn validate_language_hint(language: &str) -> HermesResult<()> {
+    let codes = language_codes(language);
+    if codes.is_empty() || codes.len() > MAX_STT_LANGUAGES {
+        return Err(HermesError::Validation(format!(
+            "STT language must name 1-{MAX_STT_LANGUAGES} comma-separated codes"
+        )));
+    }
+    if codes.iter().any(|code| {
+        code.len() > 32
+            || !code.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+    }) {
+        return Err(HermesError::Validation(
+            "STT language must be 1-32 alphanumeric, '-' or '_' characters per code".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Reject empty or control-bearing optional provider labels.
@@ -3004,7 +3353,9 @@ impl SttProvider for OpenAiSttProvider {
 
     async fn transcribe(&self, request: &SttRequest) -> HermesResult<SttResponse> {
         request.validate()?;
-        let (content_type, body) = build_multipart(request)?;
+        let trimmed = trim_request_for_cloud_stt(request);
+        let upload = trimmed.as_ref().unwrap_or(request);
+        let (content_type, body) = build_multipart(upload)?;
         let (endpoint, client) =
             build_pinned_client(self.endpoint.as_str(), self.allow_loopback, STT_TIMEOUT).await?;
         let response = client
@@ -3101,6 +3452,47 @@ fn agreed_transcription_language(value: &Value) -> Option<String> {
         .flatten()
 }
 
+/// A mono WAV request with its pauses collapsed and its quiet words kept.
+///
+/// A cloud engine mishears a quiet voice note whose words sit under the
+/// default silence threshold. The threshold follows the recording's own gated
+/// loudness, so one bump on the microphone cannot raise it and cut the voice
+/// out. Other formats are uploaded unchanged: decoding them needs a tool this
+/// transport does not own.
+fn trim_request_for_cloud_stt(request: &SttRequest) -> Option<SttRequest> {
+    if request.format != AudioFormat::Wav {
+        return None;
+    }
+    let header = parse_wav_header(&request.audio).ok()?;
+    if header.channels != 1 {
+        return None;
+    }
+    let start = usize::try_from(header.data_offset).ok()?;
+    let length = usize::try_from(header.data_len).ok()?;
+    let end = start.checked_add(length)?;
+    let pcm = request.audio.get(start..end)?;
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| i16::from_le_bytes(chunk))
+        .collect();
+    let loudness = recording_loudness(&samples, header.sample_rate);
+    let threshold = cloud_trim_threshold_db(CLOUD_TRIM_THRESHOLD_DB_DEFAULT, loudness);
+    let trimmed = trim_silence_for_cloud_stt(
+        &samples,
+        header.sample_rate,
+        threshold,
+        CLOUD_TRIM_KEEP_MS_DEFAULT,
+    )?;
+    let audio = build_wav_pcm16(&trimmed, header.sample_rate, 1).ok()?;
+    ensure_audio_size(audio.len()).ok()?;
+    Some(SttRequest {
+        audio,
+        ..request.clone()
+    })
+}
+
 /// Build a bounded `multipart/form-data` body for the OpenAI transcription API.
 fn build_multipart(request: &SttRequest) -> HermesResult<(String, Vec<u8>)> {
     let boundary = format!("hermes-boundary-{}", Uuid::new_v4().simple());
@@ -3112,7 +3504,23 @@ fn build_multipart(request: &SttRequest) -> HermesResult<(String, Vec<u8>)> {
         request.model.as_deref().unwrap_or(OPENAI_DEFAULT_MODEL),
     );
     if let Some(language) = request.language.as_deref() {
-        push_form_field(&mut body, &boundary, "language", language);
+        let model = request.model.as_deref().unwrap_or(OPENAI_DEFAULT_MODEL);
+        for (name, value) in &openai_language_fields(model, language) {
+            match value {
+                // The OpenAI list-taking transcription models read one form
+                // part per language code. A JSON array in a single part is
+                // not the wire shape they accept.
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::String(text) = item {
+                            push_form_field(&mut body, &boundary, name, text);
+                        }
+                    }
+                }
+                Value::String(text) => push_form_field(&mut body, &boundary, name, text),
+                _ => {}
+            }
+        }
     }
     if let Some(prompt) = request.prompt.as_deref() {
         push_form_field(&mut body, &boundary, "prompt", prompt);
@@ -3193,10 +3601,15 @@ impl SttProvider for CommandSttProvider {
 
     async fn transcribe(&self, request: &SttRequest) -> HermesResult<SttResponse> {
         request.validate()?;
-        let language = request.language.as_deref().unwrap_or_default();
+        // A command CLI takes one code; of several named languages it gets the
+        // first, as the local command transport has always done.
+        let language = language_codes(request.language.as_deref().unwrap_or_default())
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let model = request.model.as_deref().unwrap_or_default();
         if contains_placeholder(&self.args, "{language}") {
-            validate_substituted_option("STT language", language)?;
+            validate_substituted_option("STT language", &language)?;
         }
         if contains_placeholder(&self.args, "{model}") {
             validate_substituted_option("STT model", model)?;
@@ -3219,7 +3632,7 @@ impl SttProvider for CommandSttProvider {
             &[
                 ("{audio}", audio_path.as_str()),
                 ("{format}", request.format.as_str()),
-                ("{language}", language),
+                ("{language}", language.as_str()),
                 ("{model}", model),
             ],
         );
@@ -3473,6 +3886,194 @@ mod tests {
         )));
         assert!(tinyasr_model_url("missing.onnx").is_none());
         assert_eq!(TINYASR_MODEL_FILES.len(), 39);
+    }
+
+    #[test]
+    fn a_language_hint_names_every_language_and_forces_only_one() {
+        assert_eq!(language_codes(""), Vec::<String>::new());
+        assert_eq!(
+            language_codes(" en, ko, "),
+            ["en".to_owned(), "ko".to_owned()]
+        );
+        assert_eq!(language_codes("en,en"), ["en".to_owned()]);
+        assert_eq!(single_language("ko").as_deref(), Some("ko"));
+        assert_eq!(single_language(" en, ko "), None);
+        assert_eq!(single_language(""), None);
+
+        // A request may carry both, and still refuses a malformed code.
+        let mut request = SttRequest::new(vec![1_u8], AudioFormat::Wav);
+        request.language = Some(" en, ko, ".to_owned());
+        assert!(request.validate().is_ok());
+        request.language = Some("en, ?".to_owned());
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn openai_language_lists_get_one_normalized_code_per_item() {
+        let list = openai_language_fields("gpt-transcribe", " en, ko, ");
+        assert_eq!(
+            list.get("languages").cloned(),
+            Some(serde_json::json!(["en", "ko"]))
+        );
+        assert!(!list.contains_key("language"));
+
+        let normalized = openai_language_fields("gpt-live-transcribe", "eng");
+        assert_eq!(
+            normalized.get("languages").cloned(),
+            Some(serde_json::json!(["en"]))
+        );
+
+        let single = openai_language_fields("whisper-1", "ko");
+        assert_eq!(
+            single.get("language").cloned(),
+            Some(serde_json::json!("ko"))
+        );
+        assert!(!single.contains_key("languages"));
+        // Several languages for a single-code model: let the engine detect.
+        assert_eq!(openai_language_fields("whisper-1", "en, ko").len(), 0);
+    }
+
+    /// Values of every repeated multipart text part with one field name.
+    fn multipart_text_fields(body: &[u8], field: &str) -> Vec<String> {
+        let text = String::from_utf8_lossy(body);
+        let text: &str = text.as_ref();
+        let marker = format!("name=\"{field}\"\r\n\r\n");
+        let mut values = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find(marker.as_str()) {
+            let after = &rest[start.saturating_add(marker.len())..];
+            let Some(end) = after.find("\r\n") else {
+                break;
+            };
+            values.push(after[..end].to_owned());
+            rest = &after[end.saturating_add(2)..];
+        }
+        values
+    }
+
+    #[test]
+    fn openai_multipart_sends_one_language_field_per_code() {
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 160], 16_000, 1).unwrap();
+        let mut request = SttRequest::new(wav, AudioFormat::Wav);
+        request.model = Some("gpt-transcribe".to_owned());
+        request.language = Some(" en, ko, ".to_owned());
+        let (_, body) = build_multipart(&request).unwrap();
+        let languages = multipart_text_fields(&body, "languages");
+        assert_eq!(languages, ["en", "ko"]);
+        assert_eq!(languages.len(), 2);
+        assert_eq!(multipart_text_fields(&body, "language").len(), 0);
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("[\"en\",\"ko\"]"), "{text}");
+
+        // A model that takes one code gets one singular field, not a list.
+        request.model = Some("whisper-1".to_owned());
+        request.language = Some(" eng ".to_owned());
+        let (_, body) = build_multipart(&request).unwrap();
+        assert_eq!(multipart_text_fields(&body, "language"), ["en"]);
+        assert_eq!(multipart_text_fields(&body, "languages").len(), 0);
+    }
+
+    #[test]
+    fn a_multi_language_setting_needs_every_language_named() {
+        let config = SttSettings {
+            language: Some("en, ko-KR".to_owned()),
+            ..SttSettings::default()
+        };
+        assert_eq!(config.pinned_language().as_deref(), Some("en, ko-KR"));
+        assert!(config.covers(None));
+        assert!(!config.needs_whisper());
+        assert_eq!(config.language_codes().len(), 2);
+
+        let uncovered = SttSettings {
+            language: Some("en, ca".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(!uncovered.covers(None));
+        assert!(uncovered.needs_whisper());
+        // A local override still wins over the shared list.
+        let local = SttSettings {
+            language: Some("en, ca".to_owned()),
+            local_language: Some("ko".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(local.covers(None));
+        assert!(!local.needs_whisper());
+    }
+
+    #[test]
+    fn a_microphone_bump_cannot_raise_the_quiet_trim_threshold() {
+        let rate = 16_000_u32;
+        let second = usize::try_from(rate).unwrap();
+        let quiet = vec![200_i16; 4 * second];
+        let mut bumped = vec![0_i16; 2 * second];
+        bumped.extend(vec![12_000_i16; second / 10]);
+        bumped.extend(vec![200_i16; 4 * second]);
+
+        let quiet_level = recording_loudness(&quiet, rate).unwrap();
+        let bumped_level = recording_loudness(&bumped, rate).unwrap();
+        assert!((bumped_level - quiet_level).abs() < 1.0);
+        assert!(bumped_level < -35.0);
+
+        let quiet_threshold = cloud_trim_threshold_db(-40.0, Some(quiet_level));
+        assert!(quiet_threshold < -40.0);
+        assert!((cloud_trim_threshold_db(-40.0, None) + 40.0).abs() < f64::EPSILON);
+        // A normal recording keeps the base threshold.
+        assert!(
+            (cloud_trim_threshold_db(-40.0, Some(CLOUD_TRIM_NORMAL_LOUDNESS_DBFS)) + 40.0).abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn a_quiet_voice_note_loses_its_pauses_not_its_words() {
+        let rate = 16_000_u32;
+        let second = usize::try_from(rate).unwrap();
+        let mut samples = vec![400_i16; 5 * second];
+        samples.extend(vec![150_i16; 5 * second]);
+        samples.extend(vec![0_i16; 6 * second]);
+        samples.extend(vec![200_i16; 5 * second]);
+
+        let level = recording_loudness(&samples, rate).unwrap();
+        let threshold = cloud_trim_threshold_db(CLOUD_TRIM_THRESHOLD_DB_DEFAULT, Some(level));
+        let trimmed =
+            trim_silence_for_cloud_stt(&samples, rate, threshold, CLOUD_TRIM_KEEP_MS_DEFAULT)
+                .unwrap();
+        let millis = trimmed.len() * 1000 / second;
+        assert!((15_200..=15_400).contains(&millis), "{millis}");
+        // Words quieter than the old fixed threshold survive.
+        assert!(trimmed.contains(&150));
+        assert!(trimmed.contains(&200));
+
+        // All silence and a clip that barely shrinks are never uploaded.
+        assert!(trim_silence_for_cloud_stt(&vec![0_i16; second], rate, -40.0, 300).is_none());
+        assert!(trim_silence_for_cloud_stt(&vec![3_000_i16; second], rate, -40.0, 300).is_none());
+    }
+
+    #[test]
+    fn a_quiet_wav_request_uploads_with_its_words_kept() {
+        let rate = 16_000_u32;
+        let second = usize::try_from(rate).unwrap();
+        let mut samples = vec![400_i16; 2 * second];
+        samples.extend(vec![200_i16; 2 * second]);
+        samples.extend(vec![0_i16; 4 * second]);
+        samples.extend(vec![200_i16; 2 * second]);
+        let wav = crate::audio::build_wav_pcm16(&samples, rate, 1).unwrap();
+        let request = SttRequest::new(wav, AudioFormat::Wav);
+        let trimmed = trim_request_for_cloud_stt(&request).unwrap();
+        assert!(trimmed.audio.len() < request.audio.len());
+        let header = parse_wav_header(&trimmed.audio).unwrap();
+        let start = usize::try_from(header.data_offset).unwrap();
+        let end = start + usize::try_from(header.data_len).unwrap();
+        let data = &trimmed.audio[start..end];
+        assert!(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&chunk| i16::from_le_bytes(chunk) == 200)
+        );
+        // A format this transport cannot decode is uploaded unchanged.
+        let compressed = SttRequest::new(vec![1_u8; 8], AudioFormat::Mp3);
+        assert!(trim_request_for_cloud_stt(&compressed).is_none());
     }
 
     #[test]
@@ -4136,6 +4737,40 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_short_clip_follows_a_sure_detection_over_the_english_default() {
+        for (probability, expected) in [("0.95", "ko"), ("0.4", "en")] {
+            let directory = tempfile::tempdir().unwrap();
+            speech_models(directory.path());
+            for pack in ["ko.tzf", "en-ru-uk.tzf"] {
+                std::fs::write(directory.path().join(pack), b"pack").unwrap();
+            }
+            let body = format!(
+                r#"cat >/dev/null
+if [ "$1" = "detect" ]; then printf '%s' '{{"language":"ko","p":{probability},"speech":1.4}}'; else printf '%s' '{{"text":"good morning"}}'; fi"#
+            );
+            let engine = speech_engine(directory.path(), &body);
+            let provider = TinyAsrProvider::new(engine, directory.path())
+                .with_settings(SttSettings {
+                    local_model: Some(TINYASR_MODEL.to_owned()),
+                    language: Some("en".to_owned()),
+                    ..SttSettings::default()
+                })
+                .with_system_language("en");
+            let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+            let response = provider
+                .transcribe(&SttRequest::new(wav, AudioFormat::Wav))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.language.as_deref(),
+                Some(expected),
+                "{probability}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn tinyasr_preview_skips_missing_models() {
         let directory = tempfile::tempdir().unwrap();
         let engine = directory.path().join("hermes-asr");
@@ -4145,6 +4780,140 @@ mod tests {
         let error = provider.transcribe_preview(&request).await.unwrap_err();
         assert!(error.to_string().contains("skipped"), "{error}");
         assert!(provider.downloads_enabled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_remote_transcript_gets_one_local_tinyasr_try() {
+        let directory = tempfile::tempdir().unwrap();
+        speech_models(directory.path());
+        std::fs::write(directory.path().join("en-ru-uk.tzf"), b"pack").unwrap();
+        let body = r#"cat >/dev/null
+if [ "$1" = "detect" ]; then
+  printf '%s' '{"language":"en","speech":6.0,"p":0.95}'
+else
+  printf '%s' '{"text":"recovered words"}'
+fi"#;
+        let engine = speech_engine(directory.path(), body);
+        let provider = TinyAsrProvider::new(engine, directory.path())
+            .with_language("en")
+            .with_system_language("en");
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        let request = SttRequest::new(wav, AudioFormat::Wav);
+        let empty = SttResponse {
+            text: "  ".to_owned(),
+            language: Some("en".to_owned()),
+            duration_secs: Some(1.0),
+            provider: "openai".to_owned(),
+        };
+        let recovered = tinyasr_second_opinion(&request, &empty, Some(&provider))
+            .await
+            .unwrap();
+        assert_eq!(recovered.text, "recovered words");
+        assert_eq!(recovered.provider, "tinyasr");
+
+        // A transcript with words is final, and a TinyASR transcript never
+        // consults itself for a second opinion.
+        let spoken = SttResponse {
+            text: "already spoken".to_owned(),
+            ..empty.clone()
+        };
+        assert!(
+            tinyasr_second_opinion(&request, &spoken, Some(&provider))
+                .await
+                .is_none()
+        );
+        let tiny = SttResponse {
+            provider: TINYASR_MODEL.to_owned(),
+            ..empty
+        };
+        assert!(
+            tinyasr_second_opinion(&request, &tiny, Some(&provider))
+                .await
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_second_opinion_never_downloads_a_missing_pack() {
+        let directory = tempfile::tempdir().unwrap();
+        speech_models(directory.path());
+        let body = r#"cat >/dev/null
+printf '%s' '{"text":"must not run"}'"#;
+        let engine = speech_engine(directory.path(), body);
+        let provider = TinyAsrProvider::new(engine, directory.path()).with_language("en");
+        let before = std::fs::read_dir(directory.path()).unwrap().count();
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        let request = SttRequest::new(wav, AudioFormat::Wav);
+        let empty = SttResponse {
+            text: String::new(),
+            language: Some("en".to_owned()),
+            duration_secs: None,
+            provider: "openai".to_owned(),
+        };
+        assert!(
+            tinyasr_second_opinion(&request, &empty, Some(&provider))
+                .await
+                .is_none()
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_installed_engine_answers_a_second_opinion_without_downloading() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path(), "default").unwrap();
+        let models = tinyasr_models_dir(home.root());
+        std::fs::create_dir_all(&models).unwrap();
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE, "en-ru-uk.tzf"] {
+            std::fs::write(models.join(name), b"model").unwrap();
+        }
+        let engine = directory.path().join("hermes-asr");
+        std::fs::write(
+            &engine,
+            r#"#!/bin/sh
+cat >/dev/null
+if [ "$1" = "detect" ]; then
+  printf '%s' '{"language":"en","speech":6.0,"p":0.95}'
+else
+  printf '%s' '{"text":"recovered words"}'
+fi
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&engine).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&engine, permissions).unwrap();
+
+        // No engine on this machine answers no second opinion.
+        assert!(TinyAsrProvider::installed_at(&home, None).is_none());
+        let provider = TinyAsrProvider::installed_at(&home, Some(engine)).unwrap();
+        assert!(provider.available());
+        assert!(!provider.downloads_enabled());
+        assert_eq!(provider.models_dir(), models.as_path());
+
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        let request = SttRequest::new(wav, AudioFormat::Wav);
+        let empty = SttResponse {
+            text: String::new(),
+            language: Some("en".to_owned()),
+            duration_secs: None,
+            provider: "openai".to_owned(),
+        };
+        let recovered = tinyasr_second_opinion(&request, &empty, Some(&provider))
+            .await
+            .unwrap();
+        assert_eq!(recovered.text, "recovered words");
+        assert_eq!(recovered.provider, TINYASR_MODEL);
+
+        // A detector model that is not on disk leaves nothing to consult.
+        std::fs::remove_file(models.join(TINYASR_VAD_FILE)).unwrap();
+        let engine = provider.engine().to_path_buf();
+        assert!(TinyAsrProvider::installed_at(&home, Some(engine)).is_none());
     }
 
     fn seconds_of_audio(seconds: usize) -> Vec<u8> {

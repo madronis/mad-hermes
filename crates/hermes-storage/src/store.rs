@@ -699,7 +699,12 @@ const MAX_ABSORBED_IDENTITIES_PER_SESSION: usize = 4096;
 /// the bound still fails closed on the read side before the JSON parser sees
 /// it, keeping the per-row parse cost inside the message budget instead of
 /// scaling with whatever the database holds.
-const MAX_DISPLAY_METADATA_BYTES: usize = MAX_LOAD_MESSAGES_BYTES + 1024 * 1024;
+pub(crate) const MAX_DISPLAY_METADATA_BYTES: usize = MAX_LOAD_MESSAGES_BYTES + 1024 * 1024;
+/// Maximum bytes of one session's stored route metadata JSON (64 KiB).
+///
+/// The route record is a handful of bounded fields; the bound keeps a runaway
+/// writer from growing the session row.
+pub const MAX_SESSION_METADATA_BYTES: usize = 64 * 1024;
 /// Maximum distinct absorbed message uids one row may carry into display
 /// resolution, matching the durable absorption ledger's per-session bound.
 const MAX_ABSORBED_MESSAGE_UIDS_PER_ROW: usize = 4096;
@@ -3624,6 +3629,128 @@ impl StateStore {
         Ok(hidden.map(|value| value != 0))
     }
 
+    /// Merge the session's route metadata JSON into any existing object.
+    ///
+    /// Existing sibling keys survive a later route write. The final object
+    /// must be no larger than [`MAX_SESSION_METADATA_BYTES`]; it carries the
+    /// full route configuration a turn resolved (`_context_route`,
+    /// `gateway_runtime`, the saved endpoint, and the context length) beside
+    /// the session row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a non-object or oversized value, a
+    /// not-found error when the session does not exist, and a storage error
+    /// when the transactional write fails.
+    pub fn set_session_metadata_value(
+        &self,
+        id: &SessionId,
+        metadata: &serde_json::Value,
+    ) -> HermesResult<()> {
+        let Some(update) = metadata.as_object() else {
+            return Err(HermesError::Validation(
+                "session metadata must be a JSON object".to_owned(),
+            ));
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let existing: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT metadata FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        let raw = existing.ok_or_else(|| {
+            HermesError::NotFound(format!("session metadata row not found: {id}"))
+        })?;
+        let mut merged = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        for (key, value) in update {
+            merged.insert(key.clone(), value.clone());
+        }
+        let body =
+            serde_json::to_vec(&merged).map_err(|error| HermesError::Storage(error.to_string()))?;
+        if body.len() > MAX_SESSION_METADATA_BYTES {
+            return Err(HermesError::Validation(
+                "session metadata exceeds the storage bound".to_owned(),
+            ));
+        }
+        let serialized = serde_json::to_string(&merged)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET metadata = ?2 WHERE id = ?1",
+                params![id.as_str(), serialized],
+            )
+            .storage()?;
+        if changed != 1 {
+            return Err(HermesError::NotFound(format!(
+                "session metadata row not found: {id}"
+            )));
+        }
+        transaction.commit().storage()?;
+        Ok(())
+    }
+
+    /// Record the forum topic id used by topic-aware origin routing.
+    pub fn set_session_thread_id(
+        &self,
+        id: &SessionId,
+        thread_id: Option<&str>,
+    ) -> HermesResult<bool> {
+        let thread_id = normalized_origin_value(thread_id);
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions SET thread_id = ?2 WHERE id = ?1",
+                params![id.as_str(), thread_id],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Read the session's stored route metadata JSON, or `Ok(None)` when the
+    /// row has none.
+    ///
+    /// A blank, malformed, or non-object cell reads as `None` so a damaged
+    /// value never breaks an idle read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the read fails.
+    pub fn session_metadata_value(
+        &self,
+        id: &SessionId,
+    ) -> HermesResult<Option<serde_json::Value>> {
+        let connection = self.lock()?;
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT metadata FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .storage()?
+            .flatten();
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .filter(serde_json::Value::is_object))
+    }
+
     /// Return a session's stored title, or `Ok(None)` when no row exists.
     ///
     /// An empty string is the stored "untitled" state; a storage read failure
@@ -5596,6 +5723,7 @@ impl StateStore {
                 .storage()?;
             count_to_usize(count)?
         };
+        let reaction_index = crate::reactions::stored_reaction_index(&transaction, session_id)?;
         archive_session_live_rows(&transaction, session_id)?;
         transaction
             .execute(
@@ -5604,7 +5732,10 @@ impl StateStore {
             )
             .storage()?;
 
-        for (index, message) in messages.iter().enumerate() {
+        for (index, original_message) in messages.iter().enumerate() {
+            let applied_message =
+                crate::reactions::apply_reaction_index(original_message, &reaction_index);
+            let message = &applied_message;
             let next_index = index
                 .checked_add(1)
                 .ok_or_else(|| HermesError::Validation("message sequence overflow".to_owned()))?;
@@ -8575,7 +8706,7 @@ struct DisplayPageEntry {
 /// reset, fork, delegate, tool, or other child boundary therefore ends the
 /// walk, so such a session never inherits its parent chat's rows or outcomes.
 /// The walk is bounded and cycle-safe like every lineage walk.
-fn transcript_lineage_on(
+pub(crate) fn transcript_lineage_on(
     connection: &Connection,
     session_id: &SessionId,
 ) -> HermesResult<Vec<SessionId>> {
@@ -9378,6 +9509,13 @@ fn session_lineage_on(
     Ok(lineage)
 }
 
+pub(crate) fn session_lineage_for_tombstones(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Vec<SessionId>> {
+    session_lineage_on(connection, session_id)
+}
+
 /// The removed-identity tombstone identities recorded for `session_id` and
 /// its complete ancestor chain.
 fn tombstoned_identities_on(
@@ -9513,7 +9651,7 @@ fn absorbed_identities_on(
 /// supersedes the tombstone, and an older copy stays hidden. The pairing
 /// digest is built from the tombstone's stored SHA-256 columns, never from a
 /// retained payload.
-fn append_removed_identity_copies(
+pub(crate) fn append_removed_identity_copies(
     connection: &Connection,
     session_id: &SessionId,
     segment: &str,
@@ -10226,7 +10364,7 @@ fn validate_raw_display_metadata_len(raw: Option<&str>) -> HermesResult<()> {
 /// read time with [`StorageErr::Oversized`], which would strand the row
 /// permanently, so every write path serializes through this helper and is
 /// refused with the same error class before any row lands.
-fn serialize_display_metadata(
+pub(crate) fn serialize_display_metadata(
     metadata: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> HermesResult<Option<String>> {
     let Some(metadata) = metadata else {
@@ -11304,7 +11442,7 @@ fn conversion_error(column: usize, source: StorageErr) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(source))
 }
 
-fn role_to_str(role: Role) -> &'static str {
+pub(crate) fn role_to_str(role: Role) -> &'static str {
     match role {
         Role::System => "system",
         Role::User => "user",
@@ -12543,6 +12681,7 @@ fn write_compacted_transcript(
 ) -> HermesResult<usize> {
     let mut next_seq = 0_i64;
     let mut inserted = 0_usize;
+    let reaction_index = crate::reactions::stored_reaction_index(transaction, session_id)?;
     for message in summary {
         let seq = bump_compaction_seq(&mut next_seq)?;
         insert_message_at_seq(transaction, session_id, message, seq)?;
@@ -12557,7 +12696,8 @@ fn write_compacted_transcript(
             // recall archive under its original id first.
             rewrite_claimed_message_row(transaction, session_id, row_id, message, seq)?;
         } else {
-            insert_message_at_seq(transaction, session_id, message, seq)?;
+            let applied = crate::reactions::apply_reaction_index(message, &reaction_index);
+            insert_message_at_seq(transaction, session_id, &applied, seq)?;
             inserted += 1;
         }
     }
@@ -12662,11 +12802,13 @@ fn rewrite_claimed_message_row(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let stored: Option<StoredClaim> = transaction
         .query_row(
             "SELECT role, content, reasoning, tool_calls_json, tool_call_id, \
-                    tool_name, message_uid, display_kind FROM messages WHERE id = ?1",
+                    tool_name, message_uid, display_kind, display_metadata \
+             FROM messages WHERE id = ?1",
             params![row_id],
             |row| {
                 Ok((
@@ -12678,6 +12820,7 @@ fn rewrite_claimed_message_row(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
@@ -12692,9 +12835,14 @@ fn rewrite_claimed_message_row(
         tool_name,
         stored_uid,
         display_kind,
+        stored_metadata,
     )) = stored
     else {
-        insert_message_at_seq(transaction, session_id, message, seq)?;
+        let applied = crate::reactions::apply_reaction_index(
+            message,
+            &crate::reactions::stored_reaction_index(transaction, session_id)?,
+        );
+        insert_message_at_seq(transaction, session_id, &applied, seq)?;
         return Ok(());
     };
     let next_tool_calls_json = if message.tool_calls.is_empty() {
@@ -12717,6 +12865,10 @@ fn rewrite_claimed_message_row(
         .execute("DELETE FROM messages WHERE id = ?1", params![row_id])
         .storage()?;
     let mut replacement = message.clone();
+    replacement.display_metadata = crate::reactions::preserve_stored_reactions(
+        message.display_metadata.as_ref(),
+        stored_metadata.as_deref(),
+    );
     if replacement.uid.as_deref().is_none_or(str::is_empty) {
         replacement.uid = stored_uid.filter(|uid| !uid.is_empty());
     }
@@ -12741,7 +12893,20 @@ fn rewrite_message_row(
         Some(serde_json::to_string(&msg.tool_calls)?)
     };
     let created_at = encode_time(msg.created_at);
-    let display_metadata = serialize_display_metadata(msg.display_metadata.as_ref())?;
+    let stored_metadata: Option<String> = transaction
+        .query_row(
+            "SELECT display_metadata FROM messages WHERE id = ?1",
+            params![row_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?
+        .flatten();
+    let merged_metadata = crate::reactions::preserve_stored_reactions(
+        msg.display_metadata.as_ref(),
+        stored_metadata.as_deref(),
+    );
+    let display_metadata = serialize_display_metadata(merged_metadata.as_ref())?;
     transaction
         .execute(
             "UPDATE messages SET seq = ?2, role = ?3, content = ?4, reasoning = ?5, \
@@ -14666,6 +14831,19 @@ mod tests {
 
     use super::isolation_bounds_tests::session;
     use super::*;
+
+    #[test]
+    fn session_metadata_value_reads_a_null_cell_as_none() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let id = SessionId("metadata-null-cell".to_owned());
+        // A freshly created session row carries no metadata yet: the v30
+        // column is `TEXT NULL` and `create_session` never writes it, so the
+        // read must collapse the SQL NULL into `Ok(None)` instead of an
+        // `InvalidColumnType` storage error.
+        store.create_session(&session(&id.0, None))?;
+        assert_eq!(store.session_metadata_value(&id)?, None);
+        Ok(())
+    }
 
     #[test]
     fn recall_visibility_cache_reuses_shared_sets_without_cloning() -> HermesResult<()> {

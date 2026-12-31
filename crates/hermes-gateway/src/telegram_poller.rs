@@ -1486,6 +1486,10 @@ struct PreparedTelegramReply {
 /// Bounded per-chat/thread pending question store for rich media pairing.
 type PendingQuestionMap = Arc<Mutex<HashMap<(i64, Option<i64>), String>>>;
 
+/// Slash confirmations awaiting their confirming submit, keyed by
+/// `(chat_id, thread_id)` with the creation time in unix millis.
+type PendingSlashConfirms = Arc<Mutex<HashMap<(i64, Option<i64>), u64>>>;
+
 /// Long-polling Telegram worker for one bot token.
 pub struct TelegramPoller {
     adapter: Arc<TelegramAdapter>,
@@ -1500,6 +1504,9 @@ pub struct TelegramPoller {
     chat_queues: Mutex<HashMap<i64, mpsc::Sender<TelegramUpdate>>>,
     pending_resets: Arc<Mutex<HashSet<i64>>>,
     pending_questions: PendingQuestionMap,
+    /// Slash confirmations awaiting their confirming submit, keyed by
+    /// `(chat_id, thread_id)` with the creation time in unix millis.
+    pending_slash_confirms: PendingSlashConfirms,
     active_turns: Arc<Mutex<usize>>,
     task_limit: Arc<Semaphore>,
     oob_task_limit: Arc<Semaphore>,
@@ -1580,6 +1587,7 @@ impl TelegramPoller {
             chat_queues: Mutex::new(HashMap::new()),
             pending_resets: Arc::new(Mutex::new(HashSet::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
+            pending_slash_confirms: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(0)),
             task_limit: Arc::new(Semaphore::new(MAX_UPDATE_TASKS)),
             oob_task_limit: Arc::new(Semaphore::new(MAX_OOB_TASKS)),
@@ -1619,6 +1627,10 @@ impl TelegramPoller {
     /// the prompt that asked it travel together. Blank questions are ignored.
     /// The map is bounded to a fixed per-poller cap; registering a new key
     /// when full evicts one stored question instead of growing without bound.
+    ///
+    /// Test-only injection: production clarify/status prompts reach
+    /// `pending_questions` through the turn flow, never through this setter.
+    #[cfg(test)]
     pub fn set_pending_question(
         &self,
         chat_id: i64,
@@ -1639,6 +1651,31 @@ impl TelegramPoller {
             pending.remove(&evicted);
         }
         pending.insert(key, question.to_owned());
+    }
+
+    /// Park the slash confirmation announced by the live reset command flow.
+    fn park_slash_confirmation(&self, chat_id: i64, thread_id: Option<i64>, at_ms: u64) {
+        let mut pending = self.pending_slash_confirms_lock();
+        let key = (chat_id, thread_id);
+        if pending.len() >= MAX_PENDING_QUESTIONS
+            && !pending.contains_key(&key)
+            && let Some(evicted) = pending.keys().next().copied()
+        {
+            pending.remove(&evicted);
+        }
+        pending.insert(key, at_ms);
+    }
+
+    fn pending_slash_confirms_lock(&self) -> MutexGuard<'_, HashMap<(i64, Option<i64>), u64>> {
+        match self.pending_slash_confirms.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn claim_pending_slash_confirm(&self, chat_id: i64, thread_id: Option<i64>) -> Option<u64> {
+        self.pending_slash_confirms_lock()
+            .remove(&(chat_id, thread_id))
     }
 
     fn pending_questions_lock(&self) -> MutexGuard<'_, HashMap<(i64, Option<i64>), String>> {
@@ -2478,8 +2515,34 @@ impl TelegramPoller {
         true
     }
 
+    /// Record a Telegram group-to-supergroup migration before admission.
+    ///
+    /// Migration service messages carry no user text and may lack a sender;
+    /// recording the pair before admission means a later update in the new
+    /// supergroup already follows the old conversation id. Only Telegram's
+    /// statement in the old chat (`migrate_to_chat_id`) is trusted; claims via
+    /// `migrate_from_chat_id` in the new chat are ignored.
+    fn remember_chat_migrations(message: &TelegramIncomingMessage) {
+        let root = crate::telegram_identity::default_migrations_root();
+        if let Some(target) = crate::telegram_identity::migration_target(message.migrate_to_chat_id)
+            && let Err(error) = crate::telegram_identity::remember_migration(
+                &root,
+                &message.chat.id.to_string(),
+                target,
+            )
+        {
+            tracing::warn!(
+                error = %format_safe_log_error(&error),
+                "could not save Telegram chat migration"
+            );
+        }
+    }
+
     /// Authorize and process one already-received update.
     pub async fn process_update(&self, update: &TelegramUpdate) -> HermesResult<()> {
+        if let Some(message) = update.message.as_ref() {
+            Self::remember_chat_migrations(message);
+        }
         if !self.should_admit_update(update) {
             return Ok(());
         }
@@ -2698,7 +2761,88 @@ impl TelegramPoller {
     }
 
     fn turn_session_id(&self, message: &TelegramIncomingMessage, sender_id: i64) -> SessionId {
-        telegram_turn_session_id(message, sender_id, self.sender_scoped_recall())
+        let sender_scoped = self.sender_scoped_recall();
+        let chat_id = message.chat.id.to_string();
+        let known = crate::telegram_identity::known_chat_ids("telegram", Some(&chat_id));
+        if known.len() <= 1 {
+            return telegram_turn_session_id(message, sender_id, sender_scoped);
+        }
+        let sender_scoped_group = sender_scoped
+            && matches!(
+                telegram_chat_kind(message.chat.chat_type.as_deref()),
+                Some("group" | "channel")
+            );
+        let mut route_keys: std::collections::BTreeSet<String> = known
+            .iter()
+            .map(|known_id| telegram_route_key(known_id, sender_scoped_group, sender_id))
+            .filter(|key| {
+                self.store
+                    .get_session(&SessionId(key.clone()))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .collect();
+        // The storage-side multi-chat resolver weighs every known id of the
+        // chat family together, so a conversation created under an older id
+        // still resolves even when its per-id key spelling differs.
+        if let Ok(Some(origin)) = self.store.session_for_origin_chats(
+            "telegram",
+            &known,
+            message
+                .message_thread_id
+                .map(|thread| thread.to_string())
+                .as_deref(),
+            Some(&sender_id.to_string()),
+        ) {
+            route_keys.insert(origin.as_str().to_owned());
+        }
+        let pending = self.pending_questions_lock();
+        let resets = match self.pending_resets.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let confirms = self.pending_slash_confirms_lock();
+        let awaits_answer = |old_key: &str| {
+            known.iter().skip(1).any(|old_id| {
+                telegram_route_key(old_id, sender_scoped_group, sender_id) == old_key
+                    && old_id.parse::<i64>().is_ok_and(|old_chat| {
+                        self.old_chat_awaits_answer(old_chat, old_key, &pending, &resets, &confirms)
+                    })
+            })
+        };
+        telegram_turn_session_id_with_routes(
+            message,
+            sender_id,
+            sender_scoped,
+            &known,
+            &route_keys,
+            awaits_answer,
+        )
+    }
+
+    /// Whether one old chat still awaits an answer that keeps its conversation.
+    ///
+    /// All three pending-answer sources count: a clarify question, a blocking
+    /// approval parked for the old conversation, and a slash confirmation
+    /// awaiting its confirming submit. The sources build the shared
+    /// [`PendingAnswerState`] the conversation-key resolver judges, so a chat
+    /// waiting on any of them keeps its conversation under the migrated id.
+    fn old_chat_awaits_answer(
+        &self,
+        old_chat: i64,
+        old_key: &str,
+        pending: &HashMap<(i64, Option<i64>), String>,
+        resets: &HashSet<i64>,
+        confirms: &HashMap<(i64, Option<i64>), u64>,
+    ) -> bool {
+        let state = crate::telegram_identity::PendingAnswerState {
+            has_clarify: pending.keys().any(|(chat_id, _)| *chat_id == old_chat),
+            has_blocking_approval: self.approval_broker.pending_count_for_session(old_key) > 0,
+            has_slash_confirm: pending_slash_confirm_for_chat(confirms, old_chat)
+                || resets.contains(&old_chat),
+        };
+        state.awaits_answer()
     }
 
     async fn process_authorized(
@@ -2739,8 +2883,14 @@ impl TelegramPoller {
                 "stop" if argument.is_empty() => {
                     return self.stop_session_turn(&session_id, chat_id, thread).await;
                 }
-                "new" if argument.is_empty() => {
-                    return self.reset_session(&session_id, thread).await;
+                "new"
+                    if argument.is_empty()
+                        || argument.eq_ignore_ascii_case("confirm")
+                        || argument.eq_ignore_ascii_case("cancel") =>
+                {
+                    return self
+                        .handle_new_command(message, &session_id, chat_id, thread, argument)
+                        .await;
                 }
                 "compact" if argument.is_empty() => {
                     return self
@@ -2807,6 +2957,60 @@ impl TelegramPoller {
             &telegram_turn_origin(message),
         )
         .await
+    }
+
+    /// Handle the `/new` reset flow: arm, confirm, or cancel a reset.
+    async fn handle_new_command(
+        &self,
+        message: &TelegramIncomingMessage,
+        session_id: &SessionId,
+        chat_id: &str,
+        thread: Option<i64>,
+        argument: &str,
+    ) -> HermesResult<()> {
+        if argument.eq_ignore_ascii_case("confirm") {
+            if self
+                .claim_pending_slash_confirm(message.chat.id, thread)
+                .is_none()
+            {
+                return self
+                    .adapter
+                    .send_chunked_in_thread(
+                        chat_id,
+                        "No conversation reset confirmation is pending. Use /new first.",
+                        thread,
+                    )
+                    .await;
+            }
+            return self.reset_session(session_id, thread).await;
+        }
+        if argument.eq_ignore_ascii_case("cancel") {
+            let cancelled = self
+                .claim_pending_slash_confirm(message.chat.id, thread)
+                .is_some();
+            let reply = if cancelled {
+                "Conversation reset cancelled."
+            } else {
+                "No conversation reset confirmation is pending."
+            };
+            return self
+                .adapter
+                .send_chunked_in_thread(chat_id, reply, thread)
+                .await;
+        }
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.park_slash_confirmation(message.chat.id, thread, at_ms);
+        self.adapter
+            .send_chunked_in_thread(
+                chat_id,
+                "Reset this conversation? Send /new confirm to continue or /new cancel to keep it.",
+                thread,
+            )
+            .await
     }
 
     async fn build_turn_prompt(
@@ -3187,12 +3391,27 @@ impl TelegramPoller {
     /// Attribute the session row to this turn's sender and chat so
     /// sender-scoped recall can judge it (fail-soft: a recording miss never
     /// blocks the turn).
-    fn record_session_origin(&self, session_id: &SessionId, origin: &SessionOrigin) {
+    fn record_session_origin(
+        &self,
+        session_id: &SessionId,
+        origin: &SessionOrigin,
+        thread_id: Option<i64>,
+    ) {
         if let Err(error) = self.store.set_session_origin(session_id, origin) {
             tracing::warn!(
                 error = %format_safe_log_error(&error),
                 session_id = session_id.as_str(),
                 "failed to record Telegram session origin"
+            );
+        }
+        if let Err(error) = self.store.set_session_thread_id(
+            session_id,
+            thread_id.map(|thread| thread.to_string()).as_deref(),
+        ) {
+            tracing::warn!(
+                error = %format_safe_log_error(&error),
+                session_id = session_id.as_str(),
+                "failed to record Telegram session thread"
             );
         }
     }
@@ -4251,7 +4470,7 @@ impl TelegramPoller {
             self.agent
                 .create_session(session_id, TELEGRAM_PLATFORM)
                 .await?;
-            self.record_session_origin(session_id, origin);
+            self.record_session_origin(session_id, origin, message_thread_id);
             let _ = self
                 .adapter
                 .send_chat_action_in_thread(chat_id, "typing", message_thread_id)
@@ -4419,7 +4638,10 @@ impl TelegramPoller {
             .and_then(|message| message.effective_message_text(None));
         text.as_deref()
             .and_then(|text| self.command_for_text(text))
-            .is_some_and(|(operator, argument)| operator == "new" && argument.is_empty())
+            .is_some_and(|(operator, argument)| {
+                operator == "new"
+                    && (argument.is_empty() || argument.eq_ignore_ascii_case("confirm"))
+            })
     }
 
     fn is_session_action_update(&self, update: &TelegramUpdate) -> bool {
@@ -4580,7 +4802,7 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
-const HELP_TEXT: &str = "Hermes operator commands:\n/start, /help - this help\n/status - readiness and session status\n/usage - session token usage and account usage\n/billing - account billing and plan\n/topup - account balance and top-up portal\n/stop - stop the active turn\n/new - reset this chat's conversation\n/compact - compact this chat's session transcript\n/undo - restore the latest workspace checkpoint\n/retry - take back the last exchange and run it again\n/plan [on|off|status] - view or toggle read-only plan mode\n/approvals preapproved|off - control preapproved-only actions\n/pair <code> - redeem a single-use pairing code\n/approve <id> - approve one pending tool action\n/deny <id> - deny one pending tool action\n\nSend any other text to run a Hermes turn.";
+const HELP_TEXT: &str = "Hermes operator commands:\n/start, /help - this help\n/status - readiness and session status\n/usage - session token usage and account usage\n/billing - account billing and plan\n/topup - account balance and top-up portal\n/stop - stop the active turn\n/new, then /new confirm - reset this chat's conversation\n/compact - compact this chat's session transcript\n/undo - restore the latest workspace checkpoint\n/retry - take back the last exchange and run it again\n/plan [on|off|status] - view or toggle read-only plan mode\n/approvals preapproved|off - control preapproved-only actions\n/pair <code> - redeem a single-use pairing code\n/approve <id> - approve one pending tool action\n/deny <id> - deny one pending tool action\n\nSend any other text to run a Hermes turn.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlanCommandArg {
@@ -4654,6 +4876,7 @@ fn is_operator_name(operator: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn telegram_session_id(chat: i64) -> SessionId {
     SessionId(format!("telegram-{chat}"))
 }
@@ -4661,17 +4884,81 @@ fn telegram_session_id(chat: i64) -> SessionId {
 /// Whether `session_id` is this exact Telegram chat's shared session or one of
 /// its sender-scoped group sessions.
 ///
-/// The prefix is followed by `-<digits>`, so negative group IDs and their
-/// prefix neighbors stay distinct and non-numeric suffixes are rejected.
-fn session_belongs_to_telegram_chat(session_id: &str, chat_id: i64) -> bool {
+/// The prefix is followed by `-<digits>` with an optional
+/// `-thread-<digits>` suffix, so negative group IDs and prefix neighbors stay
+/// distinct and non-numeric or incomplete suffixes are rejected.
+fn session_belongs_to_single_telegram_chat(session_id: &str, chat_id: i64) -> bool {
     let shared = format!("telegram-{chat_id}");
     if session_id == shared {
         return true;
     }
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     session_id
         .strip_prefix(&shared)
         .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|sender| !sender.is_empty() && sender.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|suffix| match suffix.split_once("-thread-") {
+            Some((sender, thread)) => digits(sender) && digits(thread),
+            None => suffix
+                .strip_prefix("thread-")
+                .map_or_else(|| digits(suffix), digits),
+        })
+}
+
+fn session_belongs_to_telegram_chat(session_id: &str, chat_id: i64) -> bool {
+    let known = crate::telegram_identity::known_chat_ids("telegram", Some(&chat_id.to_string()));
+    if known.is_empty() {
+        return session_belongs_to_single_telegram_chat(session_id, chat_id);
+    }
+    known
+        .iter()
+        .filter_map(|known_id| known_id.parse::<i64>().ok())
+        .any(|known_id| session_belongs_to_single_telegram_chat(session_id, known_id))
+}
+
+fn telegram_route_key(chat_id: &str, sender_scoped_group: bool, sender_id: i64) -> String {
+    if sender_scoped_group {
+        format!("telegram-{chat_id}-{sender_id}")
+    } else {
+        format!("telegram-{chat_id}")
+    }
+}
+
+/// Whether the slash-confirmation map holds any thread of `chat_id`.
+fn pending_slash_confirm_for_chat(
+    confirms: &HashMap<(i64, Option<i64>), u64>,
+    chat_id: i64,
+) -> bool {
+    confirms
+        .keys()
+        .any(|(stored_chat, _)| *stored_chat == chat_id)
+}
+
+fn telegram_turn_session_id_with_routes(
+    message: &TelegramIncomingMessage,
+    sender_id: i64,
+    sender_scoped: bool,
+    known: &[String],
+    route_keys: &std::collections::BTreeSet<String>,
+    awaits_answer: impl FnOnce(&str) -> bool,
+) -> SessionId {
+    let sender_scoped_group = sender_scoped
+        && matches!(
+            telegram_chat_kind(message.chat.chat_type.as_deref()),
+            Some("group" | "channel")
+        );
+    let chat_id = message.chat.id.to_string();
+    let key = crate::telegram_identity::conversation_key_from_known(
+        known,
+        &chat_id,
+        route_keys,
+        awaits_answer,
+        |chat_id| telegram_route_key(chat_id, sender_scoped_group, sender_id),
+    );
+    message
+        .message_thread_id
+        .map_or(SessionId(key.clone()), |thread| {
+            SessionId(format!("{key}-thread-{thread}"))
+        })
 }
 
 fn telegram_turn_session_id(
@@ -4679,15 +4966,16 @@ fn telegram_turn_session_id(
     sender_id: i64,
     sender_scoped: bool,
 ) -> SessionId {
-    if sender_scoped
-        && matches!(
-            telegram_chat_kind(message.chat.chat_type.as_deref()),
-            Some("group" | "channel")
-        )
-    {
-        return SessionId(format!("telegram-{}-{sender_id}", message.chat.id));
-    }
-    telegram_session_id(message.chat.id)
+    let chat_id = message.chat.id.to_string();
+    let known = crate::telegram_identity::known_chat_ids("telegram", Some(&chat_id));
+    telegram_turn_session_id_with_routes(
+        message,
+        sender_id,
+        sender_scoped,
+        &known,
+        &std::collections::BTreeSet::new(),
+        |_| false,
+    )
 }
 
 /// Normalize a Telegram chat type into the stored chat-kind column:
@@ -4718,6 +5006,29 @@ fn session_chat_id(session_id: &SessionId) -> HermesResult<i64> {
         .as_str()
         .strip_prefix("telegram-")
         .ok_or_else(|| HermesError::Validation("not a Telegram session ID".to_owned()))?;
+    // A topic-scoped session names `telegram-<chat>-topic-<thread>` (or the
+    // poller's `-thread-<thread>` spelling) with an optional `-<sender>`
+    // tail. The scoped suffix is stripped first, so the literal text is
+    // never mistaken for part of a negative group chat id
+    // (`telegram--100123-topic-42`).
+    let raw = match raw
+        .split_once("-topic-")
+        .or_else(|| raw.split_once("-thread-"))
+    {
+        Some((before_topic, topic_rest)) => {
+            let thread = topic_rest
+                .split_once('-')
+                .map_or(topic_rest, |(thread, _)| thread);
+            let digits = !thread.is_empty() && thread.bytes().all(|byte| byte.is_ascii_digit());
+            if !digits {
+                return Err(HermesError::Validation(
+                    "invalid Telegram chat ID in session".to_owned(),
+                ));
+            }
+            before_topic
+        }
+        None => raw,
+    };
     if let Ok(chat) = raw.parse::<i64>() {
         return Ok(chat);
     }
@@ -5089,7 +5400,7 @@ async fn forward_telegram_approval_request(
     // A guarded file write draws its change line by line; until its request
     // is parked the card keeps the text preview every other card shows.
     let file_diff = broker.approval_file_diff_for_call_in_session(session_id.as_str(), &call_id);
-    let message = match file_diff.as_ref() {
+    let prompt = match file_diff.as_ref() {
         Some(file_diff) => format_file_write_prompt(
             &tool,
             &reason,
@@ -5108,6 +5419,10 @@ async fn forward_telegram_approval_request(
             allow_session,
             &audience,
         ),
+    };
+    let message = match broker.approval_title_for_call_in_session(session_id.as_str(), &call_id) {
+        Some(title) => format!("{title}\n\n{prompt}"),
+        None => prompt,
     };
     let keyboard = approval_inline_keyboard(&call_id, allow_always, allow_session);
     let delivery = if let Some(keyboard) = keyboard
@@ -6010,6 +6325,8 @@ mod tests {
                 quote: None,
                 reply_to_message: None,
                 rich_message: None,
+                migrate_to_chat_id: None,
+                migrate_from_chat_id: None,
             }),
             callback_query: None,
         }
@@ -6063,6 +6380,8 @@ mod tests {
                     quote: None,
                     reply_to_message: None,
                     rich_message: None,
+                    migrate_to_chat_id: None,
+                    migrate_from_chat_id: None,
                 }),
                 data: Some(data.to_owned()),
             }),
@@ -6993,6 +7312,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_chat_awaiting_an_approval_or_confirmation_keeps_its_conversation() {
+        let fixture = Fixture::new("777", "").await;
+        let old_key = "telegram--1001";
+        let empty_questions: HashMap<(i64, Option<i64>), String> = HashMap::new();
+        let empty_resets: HashSet<i64> = HashSet::new();
+        let empty_confirms: HashMap<(i64, Option<i64>), u64> = HashMap::new();
+        assert!(!fixture.poller.old_chat_awaits_answer(
+            -1001,
+            old_key,
+            &empty_questions,
+            &empty_resets,
+            &empty_confirms
+        ));
+
+        // A parked blocking approval for the old conversation counts, so a
+        // message arriving under the migrated id keeps the old session.
+        let broker = Arc::clone(&fixture.broker);
+        let approval = tokio::spawn(async move {
+            broker
+                .request_approval(hermes_agent::ApprovalRequest::new(
+                    SessionId(old_key.to_owned()),
+                    "terminal".to_owned(),
+                    json!({"command": "sudo id"}),
+                    "test approval".to_owned(),
+                    hermes_security::RiskLevel::High,
+                ))
+                .await
+        });
+        for _ in 0..200 {
+            if fixture.broker.pending_count_for_session(old_key) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            fixture.poller.old_chat_awaits_answer(
+                -1001,
+                old_key,
+                &empty_questions,
+                &empty_resets,
+                &empty_confirms
+            ),
+            "a blocking approval keeps the old conversation"
+        );
+        approval.abort();
+        let _ = approval.await;
+
+        // A slash confirmation awaiting its confirming submit counts too: the
+        // real pending-confirmation map names the old chat.
+        let confirms: HashMap<(i64, Option<i64>), u64> =
+            HashMap::from([((-1001, None), 1_000_u64)]);
+        assert!(
+            fixture.poller.old_chat_awaits_answer(
+                -1001,
+                old_key,
+                &empty_questions,
+                &empty_resets,
+                &confirms
+            ),
+            "a slash confirmation keeps the old conversation"
+        );
+
+        // A pending clarify question still counts.
+        let questions: HashMap<(i64, Option<i64>), String> =
+            HashMap::from([((-1001, None), "which one?".to_owned())]);
+        assert!(fixture.poller.old_chat_awaits_answer(
+            -1001,
+            old_key,
+            &questions,
+            &empty_resets,
+            &empty_confirms
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_pending_slash_confirmation_on_the_old_chat_keeps_its_conversation() {
+        let fixture = Fixture::new("778", "").await;
+        let poller = &fixture.poller;
+        // The chat migrated: the basic group became the `-100...` supergroup.
+        let root = std::env::temp_dir().join(format!(
+            "hermes-telegram-migrations-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::telegram_identity::remember_migration(&root, "-2001", -1_000_002).unwrap();
+        // A real inbound reset command in the old chat parks its confirmation.
+        poller
+            .process_update(&group_update(900, 42, -2001, "/new"))
+            .await
+            .unwrap();
+        assert!(pending_slash_confirm_for_chat(
+            &poller.pending_slash_confirms_lock(),
+            -2001
+        ));
+
+        let build = |chat: &str| format!("telegram-{chat}");
+        let routes = std::collections::BTreeSet::from([
+            "telegram--2001".to_owned(),
+            "telegram--1000002".to_owned(),
+        ]);
+        // Both routes already exist, so the new chat would win its own key ...
+        assert_eq!(
+            crate::telegram_identity::conversation_key(
+                "telegram",
+                "-1000002",
+                &routes,
+                |_| false,
+                build
+            ),
+            "telegram--1000002"
+        );
+        // ... but the old chat still awaits a slash confirmation. The routing
+        // resolver `turn_session_id` builds weighs the poller's real pending
+        // maps, so a message arriving under the migrated id keeps the old
+        // conversation.
+        let known =
+            crate::telegram_identity::known_chat_ids_in(&root, "telegram", Some("-1000002"));
+        assert_eq!(known.first().map(String::as_str), Some("-1000002"));
+        let old_id = known.get(1).cloned().unwrap_or_default();
+        assert_eq!(old_id, "-2001");
+        let sender_scoped_group = false;
+        let route_keys = routes;
+        let message = update(1, 42, -1_000_002, "hello").message.unwrap();
+        let awaits_answer = |old_key: &str| {
+            known.iter().skip(1).any(|known_id| {
+                telegram_route_key(known_id, sender_scoped_group, 42) == old_key
+                    && known_id.parse::<i64>().is_ok_and(|old_chat| {
+                        let pending = poller.pending_questions_lock();
+                        let resets = match poller.pending_resets.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let confirms = poller.pending_slash_confirms_lock();
+                        poller
+                            .old_chat_awaits_answer(old_chat, old_key, &pending, &resets, &confirms)
+                    })
+            })
+        };
+        assert_eq!(
+            telegram_turn_session_id_with_routes(
+                &message,
+                42,
+                sender_scoped_group,
+                &known,
+                &route_keys,
+                awaits_answer,
+            )
+            .as_str(),
+            "telegram--2001",
+            "the pending slash confirmation keeps the old conversation"
+        );
+
+        // The confirming submit claims the confirmation, ending the wait: the
+        // next message under the migrated id starts the new conversation.
+        poller
+            .process_update(&group_update(901, 42, -2001, "/new confirm"))
+            .await
+            .unwrap();
+        assert!(!pending_slash_confirm_for_chat(
+            &poller.pending_slash_confirms_lock(),
+            -2001
+        ));
+        let route_keys = std::collections::BTreeSet::from([
+            "telegram--2001".to_owned(),
+            "telegram--1000002".to_owned(),
+        ]);
+        let known =
+            crate::telegram_identity::known_chat_ids_in(&root, "telegram", Some("-1000002"));
+        let message = update(2, 42, -1_000_002, "hello again").message.unwrap();
+        let awaits_answer = |old_key: &str| {
+            known.iter().skip(1).any(|known_id| {
+                telegram_route_key(known_id, sender_scoped_group, 42) == old_key
+                    && known_id.parse::<i64>().is_ok_and(|old_chat| {
+                        let pending = poller.pending_questions_lock();
+                        let resets = match poller.pending_resets.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let confirms = poller.pending_slash_confirms_lock();
+                        poller
+                            .old_chat_awaits_answer(old_chat, old_key, &pending, &resets, &confirms)
+                    })
+            })
+        };
+        assert_eq!(
+            telegram_turn_session_id_with_routes(
+                &message,
+                42,
+                sender_scoped_group,
+                &known,
+                &route_keys,
+                awaits_answer,
+            )
+            .as_str(),
+            "telegram--1000002"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn mixed_rich_photo_turn_preserves_top_level_caption_and_pending_question() {
         let (mut fixture, prompts) = recording_fixture().await;
         enable_media_cache(&mut fixture);
@@ -7646,11 +8165,13 @@ mod tests {
             .process_update(&update(2, 42, 42, "hello"))
             .await
             .unwrap();
-        fixture
-            .poller
-            .process_update(&update(3, 42, 42, "/new"))
-            .await
-            .unwrap();
+        for (update_id, command) in [(3, "/new"), (30, "/new confirm")] {
+            fixture
+                .poller
+                .process_update(&update(update_id, 42, 42, command))
+                .await
+                .unwrap();
+        }
         let messages = fixture
             .store
             .load_messages(&SessionId("telegram-42".to_owned()))
@@ -8184,13 +8705,17 @@ mod tests {
             .broker
             .associate_call_id("telegram-42", "reset-call");
 
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            fixture.poller.process_update(&update(21, 42, 42, "/new")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        for (update_id, command) in [(21, "/new"), (22, "/new confirm")] {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                fixture
+                    .poller
+                    .process_update(&update(update_id, 42, 42, command)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(1), turn)
             .await
             .unwrap()
@@ -9414,7 +9939,10 @@ mod tests {
             .unwrap();
 
         let mut flood: Vec<TelegramUpdate> = (0..(MAX_OOB_TASKS + 8))
-            .map(|idx| group_update(100 + i64::try_from(idx).unwrap(), 42, 10, "/new"))
+            .map(|idx| {
+                let command = if idx == 0 { "/new" } else { "/new confirm" };
+                group_update(100 + i64::try_from(idx).unwrap(), 42, 10, command)
+            })
             .collect();
         flood.push(group_update(500, 42, 20, "/stop"));
         fixture.api.updates.lock().unwrap().push_back(json!(flood));
@@ -11285,7 +11813,13 @@ mod tests {
     }
 
     fn seed_telegram_session(store: &StateStore, chat_id: i64) -> SessionId {
-        let session_id = telegram_session_id(chat_id);
+        seed_telegram_session_at(store, telegram_session_id(chat_id))
+    }
+
+    /// Seed one session under an explicit id, such as the topic-scoped
+    /// `telegram-<chat>-thread-<thread>` spelling the poller's turn-session
+    /// helper resolves for forum-topic updates.
+    fn seed_telegram_session_at(store: &StateStore, session_id: SessionId) -> SessionId {
         let now = time::OffsetDateTime::now_utc();
         store
             .create_session(&hermes_core::SessionMetadata {
@@ -12190,6 +12724,15 @@ mod tests {
             u.message.as_mut().unwrap().message_thread_id = Some(99);
             u
         };
+
+        // Forum topics are isolated into topic-scoped sessions: the commands
+        // sent in topic 99 resolve the poller's own topic-scoped session id
+        // (derived here through its turn-session helper), not the root
+        // `telegram-7` chat session. Seed it alongside the root session so
+        // /compact and /undo in the topic find their active session.
+        let topic_message = threaded(0, "").message.unwrap();
+        let topic_session = poller.turn_session_id(&topic_message, 42);
+        seed_telegram_session_at(&fixture.store, topic_session);
 
         assert!(poller.is_session_action_update(&threaded(1, "/compact@mybot")));
         assert!(poller.is_session_action_update(&threaded(2, "/undo@mybot")));

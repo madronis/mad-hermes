@@ -166,6 +166,12 @@ impl TurnCompactionGuard {
         next <= crate::compaction::MAX_COMPACTION_WAITS
     }
 
+    /// Exhaust the remaining rival-compaction wait budget for this turn after a
+    /// timed-out or unreadable overflow lock wait so the turn does not wait again.
+    pub fn exhaust_deferral_waits(&mut self) {
+        self.waits = crate::compaction::MAX_COMPACTION_WAITS;
+    }
+
     /// Fingerprint the tool results one round appended, deduplicating lines
     /// within each row.
     ///

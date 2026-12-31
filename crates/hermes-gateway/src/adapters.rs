@@ -336,6 +336,13 @@ pub struct TelegramIncomingMessage {
     /// Optional text selection quoted from the replied-to message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<serde_json::Value>,
+    /// New supergroup id Telegram sent on a basic group's migration service
+    /// message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate_to_chat_id: Option<i64>,
+    /// Old basic-group id Telegram sent on a message in the new supergroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate_from_chat_id: Option<i64>,
 }
 
 impl TelegramIncomingMessage {

@@ -2510,7 +2510,7 @@ mod tests {
                 2_000,
             );
             assert_eq!(preview.hydrated_rows, stored);
-            assert!(preview.pickable_urls.is_empty());
+            assert_eq!(preview.pickable_urls.len(), 0);
         }
     }
 }

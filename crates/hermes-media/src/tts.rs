@@ -4,11 +4,16 @@
 //! Remote providers validate their base URL with
 //! [`crate::validate_media_endpoint`], disable redirects, bound the synthesized
 //! audio to [`MAX_AUDIO_BYTES`], and redact both credential shapes and the exact
-//! API key from error bodies. The command provider never invokes a shell: it receives
-//! a pre-rendered argv vector, a cleared environment, and a hard deadline.
+//! API key from error bodies. Edge synthesizes each sentence alone with long
+//! silence before and after the words; a sentence clip keeps a natural pause
+//! instead, so a streamed reply does not stand still at every join. A clip Edge
+//! encoded as MP3 is decoded through ffmpeg to find that silence, so the paced
+//! clip is a WAV. The command provider never invokes a shell: it receives a
+//! pre-rendered argv vector, a cleared environment, and a hard deadline.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -29,7 +34,8 @@ use tokio_tungstenite::tungstenite::{Message, http};
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
 
 use crate::audio::{
-    AudioFormat, MAX_AUDIO_BYTES, OggCodec, build_wav_pcm16, ensure_audio_size, sniff_ogg_codec,
+    AudioFormat, MAX_AUDIO_BYTES, OggCodec, build_wav_pcm16, ensure_audio_size, parse_wav_header,
+    sniff_ogg_codec,
 };
 use crate::http::{
     build_pinned_client, join_endpoint, read_bounded_response_with_secret, read_error_body,
@@ -44,6 +50,39 @@ use crate::process::{
 /// Maximum number of Unicode scalar values accepted in one synthesis request.
 pub const MAX_TTS_TEXT_CHARS: usize = 4_096;
 
+/// Silence kept before the first words of one Edge sentence clip, in
+/// milliseconds.
+pub const EDGE_CLIP_LEAD_MS: u32 = 50;
+
+/// Silence kept after the last words of one Edge sentence clip, in
+/// milliseconds.
+pub const EDGE_CLIP_TAIL_MS: u32 = 350;
+
+/// Peak of a 10 ms window below which an Edge clip is silent, of 32768: about
+/// -50 dBFS. A soft onset stays above it.
+pub const EDGE_CLIP_SILENCE_PEAK: u16 = 100;
+
+/// Deadline for decoding one compressed Edge clip.
+const EDGE_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// ffmpeg invocation that reads a clip on standard input and writes mono
+/// 24 kHz PCM16 WAV to standard output.
+const EDGE_DECODE_ARGS: &[&str] = &[
+    "-nostdin",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    "pipe:0",
+    "-ac",
+    "1",
+    "-ar",
+    "24000",
+    "-f",
+    "wav",
+    "pipe:1",
+];
+
 /// Whether this host can synthesize a relayed reply with `provider`.
 ///
 /// Direct renderer speech does not need these dependencies, so callers report
@@ -54,7 +93,7 @@ pub const MAX_TTS_TEXT_CHARS: usize = 4_096;
 pub fn relay_available(provider: &str, credential_present: bool, command_present: bool) -> bool {
     match provider.trim().to_ascii_lowercase().as_str() {
         "" | "openai" | "elevenlabs" | "eleven_labs" | "gemini" | "google" => credential_present,
-        "command" | "local" => command_present,
+        "command" | "local" | "edge" | "edge-tts" => command_present,
         _ => false,
     }
 }
@@ -227,6 +266,51 @@ fn validate_label(label: &str, value: Option<&str>) -> HermesResult<()> {
     Ok(())
 }
 
+/// Shorten the silence around one Edge sentence clip.
+///
+/// Edge synthesizes every sentence alone with about 0.2 s of silence before
+/// the words and 0.9 s after them, so a streamed reply stands still for over a
+/// second at each join. Keeping 50 ms before and 350 ms after leaves a natural
+/// sentence pause. Only a 10 ms window above [`EDGE_CLIP_SILENCE_PEAK`] counts
+/// as sound, so a soft onset is not cut; an all-silent clip is returned
+/// unchanged.
+#[must_use]
+pub fn trim_clip_silence(samples: &[i16], sample_rate: u32) -> Vec<i16> {
+    if samples.is_empty() || sample_rate == 0 {
+        return samples.to_vec();
+    }
+    let rate = usize::try_from(sample_rate).unwrap_or_default();
+    let window = (rate / 100).max(1);
+    let lead = usize::try_from(EDGE_CLIP_LEAD_MS)
+        .unwrap_or_default()
+        .saturating_mul(rate)
+        / 1000;
+    let tail = usize::try_from(EDGE_CLIP_TAIL_MS)
+        .unwrap_or_default()
+        .saturating_mul(rate)
+        / 1000;
+    let sounds = |start: usize| {
+        samples[start..(start + window).min(samples.len())]
+            .iter()
+            .any(|sample| sample.unsigned_abs() > EDGE_CLIP_SILENCE_PEAK)
+    };
+    let Some(first) = (0..samples.len())
+        .step_by(window)
+        .find(|start| sounds(*start))
+    else {
+        return samples.to_vec();
+    };
+    let last = (0..samples.len())
+        .step_by(window)
+        .rev()
+        .find(|start| sounds(*start))
+        .unwrap_or(first)
+        + window;
+    let begin = first.saturating_sub(lead);
+    let end = last.saturating_add(tail).min(samples.len());
+    samples[begin..end].to_vec()
+}
+
 /// Synthetic audio returned by a TTS provider.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TtsResponse {
@@ -241,6 +325,293 @@ pub struct TtsResponse {
     pub sample_rate: Option<u32>,
     /// Stable provider identifier that produced the audio.
     pub provider: String,
+}
+
+impl TtsResponse {
+    /// Shorten the silence Edge puts around every sentence clip.
+    ///
+    /// Only an Edge clip that already holds its samples is changed: a mono
+    /// WAV, or raw PCM16 whose sample rate the response reports. Another
+    /// provider's clip is not ours to cut, and a compressed Edge clip has to
+    /// be decoded first, which [`pace_edge_audio`] does. A response this
+    /// transport cannot parse is returned unchanged.
+    #[must_use]
+    pub fn with_sentence_pacing(mut self) -> Self {
+        if !self.provider.eq_ignore_ascii_case("edge") {
+            return self;
+        }
+        match self.format {
+            AudioFormat::Wav => {
+                if let Some(audio) = trim_wav_clip(&self.audio) {
+                    self.audio = audio;
+                }
+            }
+            AudioFormat::Pcm16 => {
+                if let Some(sample_rate) = self.sample_rate
+                    && let Some(audio) = trim_pcm16_clip(&self.audio, sample_rate)
+                {
+                    self.audio = audio;
+                }
+            }
+            AudioFormat::Mp3
+            | AudioFormat::Ogg
+            | AudioFormat::Flac
+            | AudioFormat::Webm
+            | AudioFormat::M4a => {}
+        }
+        self
+    }
+}
+
+/// Little-endian PCM16 samples of `pcm`, or `None` when a sample is cut off.
+fn pcm16_samples(pcm: &[u8]) -> Option<Vec<i16>> {
+    if !pcm.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| i16::from_le_bytes(chunk))
+            .collect(),
+    )
+}
+
+/// Samples of a mono PCM16 WAV with its sample rate, or `None` when the clip
+/// is not one this transport can read or holds no samples at all.
+fn wav_clip_samples(wav: &[u8]) -> Option<(Vec<i16>, u32)> {
+    let header = parse_wav_header(wav).ok()?;
+    if header.channels != 1 {
+        return None;
+    }
+    let start = usize::try_from(header.data_offset).ok()?;
+    let length = usize::try_from(header.data_len).ok()?;
+    let samples = pcm16_samples(wav.get(start..start.checked_add(length)?)?)?;
+    (!samples.is_empty()).then_some((samples, header.sample_rate))
+}
+
+/// Mono WAV clip with the silence around its words shortened.
+fn trim_wav_clip(wav: &[u8]) -> Option<Vec<u8>> {
+    let (samples, sample_rate) = wav_clip_samples(wav)?;
+    build_wav_pcm16(&trim_clip_silence(&samples, sample_rate), sample_rate, 1).ok()
+}
+
+/// Raw PCM16 clip with the silence around its words shortened.
+fn trim_pcm16_clip(pcm: &[u8], sample_rate: u32) -> Option<Vec<u8>> {
+    let samples = pcm16_samples(pcm)?;
+    if samples.is_empty() {
+        return None;
+    }
+    Some(
+        trim_clip_silence(&samples, sample_rate)
+            .iter()
+            .copied()
+            .flat_map(i16::to_le_bytes)
+            .collect(),
+    )
+}
+
+/// Position of the chunk named `identifier` at or after `from` in `bytes`,
+/// where its eight header bytes fit.
+fn find_chunk(bytes: &[u8], identifier: [u8; 4], from: usize) -> Option<usize> {
+    let rest = bytes.get(from..)?;
+    rest.windows(4)
+        .position(|window| window == identifier.as_slice())
+        .map(|position| from.saturating_add(position))
+        .filter(|&position| bytes.get(position.saturating_add(8)..).is_some())
+}
+
+/// Samples of the mono PCM16 WAV ffmpeg streamed, with its sample rate.
+///
+/// A WAV written to a pipe keeps the sizes its muxer started with, because the
+/// muxer cannot go back to fill them in: the `data` chunk declares nothing, or
+/// more than the stream holds. The chunks are therefore found by their names
+/// instead of walked, and the sample data runs to the end of the stream.
+fn piped_wav_samples(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
+    if bytes.len() < 12 || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    if !bytes.starts_with(b"RIFF") && !bytes.starts_with(b"RF64") {
+        return None;
+    }
+    let format = find_chunk(bytes, *b"fmt ", 12)?;
+    let fields = bytes.get(format.saturating_add(8)..format.saturating_add(24))?;
+    let tag = u16::from_le_bytes([fields[0], fields[1]]);
+    let channels = u16::from_le_bytes([fields[2], fields[3]]);
+    let sample_rate = u32::from_le_bytes([fields[4], fields[5], fields[6], fields[7]]);
+    let bits = u16::from_le_bytes([fields[14], fields[15]]);
+    if tag != 1 || channels != 1 || bits != 16 {
+        return None;
+    }
+    let data = find_chunk(bytes, *b"data", format.saturating_add(24))?;
+    let pcm = bytes.get(data.saturating_add(8)..)?;
+    let samples = pcm16_samples(&pcm[..pcm.len() / 2 * 2])?;
+    (!samples.is_empty()).then_some((samples, sample_rate))
+}
+
+/// Whether a clip has to be decoded before its samples can be read.
+const fn is_compressed(format: AudioFormat) -> bool {
+    matches!(
+        format,
+        AudioFormat::Mp3
+            | AudioFormat::Ogg
+            | AudioFormat::Flac
+            | AudioFormat::Webm
+            | AudioFormat::M4a
+    )
+}
+
+/// Decode a compressed Edge clip to mono PCM16 WAV through ffmpeg.
+///
+/// The decoder is the operator's ffmpeg, run without a shell or an inherited
+/// environment, fed the clip on standard input, and bounded in time and in
+/// output. A missing decoder, or one that cannot read the clip, answers
+/// `None`.
+async fn decode_edge_clip(audio: &[u8], ffmpeg: &Path) -> Option<Vec<u8>> {
+    let arguments: Vec<String> = EDGE_DECODE_ARGS.iter().map(|&arg| arg.to_owned()).collect();
+    let decoded = run_command(CommandPlan {
+        program: ffmpeg.to_str()?,
+        args: &arguments,
+        stdin: Some(audio),
+        timeout: EDGE_DECODE_TIMEOUT,
+        max_stdout: MAX_AUDIO_BYTES,
+        max_stderr: MAX_COMMAND_STDERR,
+        label: "TTS Edge decode",
+    })
+    .await;
+    match decoded {
+        Ok(output) => Some(output.stdout),
+        Err(error) => {
+            tracing::debug!(%error, "TTS Edge decode skipped");
+            None
+        }
+    }
+}
+
+/// WAV of a decoded Edge clip with the silence around its words shortened,
+/// with its sample rate, or `None` when the clip stays as it is.
+fn paced_decode(decoded: &[u8]) -> Option<(Vec<u8>, u32)> {
+    let (samples, sample_rate) = piped_wav_samples(decoded)?;
+    let trimmed = trim_clip_silence(&samples, sample_rate);
+    if trimmed.len() == samples.len() {
+        return None;
+    }
+    Some((build_wav_pcm16(&trimmed, sample_rate, 1).ok()?, sample_rate))
+}
+
+/// Shorten the silence Edge puts around one sentence clip, whatever its
+/// format.
+///
+/// A mono WAV or raw PCM16 Edge clip is trimmed as it is. A compressed Edge
+/// clip, such as the MP3 `edge-tts` writes, is decoded to mono 24 kHz PCM16
+/// WAV through `ffmpeg` first, so the paced clip is a WAV even though the
+/// sentence was synthesized as MP3. Without `ffmpeg` a compressed clip is
+/// returned unchanged: its silence cannot be found in the encoded bytes.
+/// Another provider's clip is not ours to cut and is returned as it is.
+#[must_use]
+pub async fn pace_edge_audio(response: TtsResponse, ffmpeg: Option<&Path>) -> TtsResponse {
+    if !is_compressed(response.format) {
+        return response.with_sentence_pacing();
+    }
+    if !response.provider.eq_ignore_ascii_case("edge") {
+        return response;
+    }
+    let Some(ffmpeg) = ffmpeg else {
+        return response;
+    };
+    let Some(decoded) = decode_edge_clip(&response.audio, ffmpeg).await else {
+        return response;
+    };
+    let Some((audio, sample_rate)) = paced_decode(&decoded) else {
+        return response;
+    };
+    if ensure_audio_size(audio.len()).is_err() {
+        return response;
+    }
+    TtsResponse {
+        audio,
+        format: AudioFormat::Wav,
+        content_type: Some(AudioFormat::Wav.mime_type().to_owned()),
+        sample_rate: Some(sample_rate),
+        provider: response.provider,
+    }
+}
+
+/// Synthesize sentence chunks one request each and pace every clip.
+///
+/// Every request is `template` with its text replaced, so the voice, model,
+/// format, speed, and instructions carry over to each sentence. The first
+/// request carries `previous_text`, what the listener heard just before it, as
+/// its continuity hint; each later request carries the chunk synthesized just
+/// before it. A compressed Edge clip is decoded through `ffmpeg`, when one is
+/// available, so that it can be paced.
+pub async fn synthesize_paced_sentences(
+    chunks: &[String],
+    template: &TtsRequest,
+    provider: &dyn TtsProvider,
+    previous_text: &str,
+    ffmpeg: Option<&Path>,
+) -> HermesResult<Vec<TtsResponse>> {
+    let mut previous = previous_text.to_owned();
+    let mut responses = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let request = TtsRequest {
+            text: chunk.clone(),
+            ..template.clone()
+        };
+        let response = provider
+            .synthesize_with_previous(&request, &previous)
+            .await?;
+        responses.push(pace_edge_audio(response, ffmpeg).await);
+        previous.clone_from(chunk);
+    }
+    Ok(responses)
+}
+
+/// Join paced sentence clips into one clip of the same audio.
+///
+/// Only clips that already hold their samples join: mono WAV clips at one
+/// sample rate, or raw PCM16 clips. Compressed clips cannot be joined without
+/// decoding them, and neither can clips of mixed formats, so those answer
+/// `None` and the caller keeps its own path. An empty list answers `None`.
+#[must_use]
+pub fn join_paced_clips(clips: &[TtsResponse]) -> Option<TtsResponse> {
+    let first = clips.first()?;
+    let mut joined = first.clone();
+    match first.format {
+        AudioFormat::Wav => {
+            let (mut samples, sample_rate) = wav_clip_samples(&first.audio)?;
+            for clip in &clips[1..] {
+                if clip.format != AudioFormat::Wav {
+                    return None;
+                }
+                let (more, rate) = wav_clip_samples(&clip.audio)?;
+                if rate != sample_rate {
+                    return None;
+                }
+                samples.extend(more);
+            }
+            joined.audio = build_wav_pcm16(&samples, sample_rate, 1).ok()?;
+            joined.sample_rate = Some(sample_rate);
+        }
+        AudioFormat::Pcm16 => {
+            for clip in &clips[1..] {
+                if clip.format != AudioFormat::Pcm16 {
+                    return None;
+                }
+                joined.audio.extend_from_slice(&clip.audio);
+            }
+        }
+        AudioFormat::Mp3
+        | AudioFormat::Ogg
+        | AudioFormat::Flac
+        | AudioFormat::Webm
+        | AudioFormat::M4a => return None,
+    }
+    if ensure_audio_size(joined.audio.len()).is_err() {
+        return None;
+    }
+    Some(joined)
 }
 
 /// Asynchronous text-to-speech provider contract.
@@ -1661,6 +2032,7 @@ pub struct CommandTtsProvider {
     args: Vec<String>,
     format: AudioFormat,
     timeout: Duration,
+    provider: String,
 }
 
 impl CommandTtsProvider {
@@ -1672,13 +2044,23 @@ impl CommandTtsProvider {
             args,
             format,
             timeout: COMMAND_TIMEOUT,
+            provider: "command-tts".to_owned(),
         }
     }
 
-    /// Override the command deadline.
+    /// Override the deadline for one command run.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Report the runtime that the command backs, such as `edge` for an Edge
+    /// TTS command. Sentence pacing keys off this name, so the runtime must be
+    /// reported exactly rather than as a generic command transport.
+    #[must_use]
+    pub fn with_provider_name(mut self, provider: impl Into<String>) -> Self {
+        self.provider = provider.into();
         self
     }
 
@@ -1692,7 +2074,7 @@ impl CommandTtsProvider {
 #[async_trait]
 impl TtsProvider for CommandTtsProvider {
     fn name(&self) -> &str {
-        "command-tts"
+        self.provider.as_str()
     }
 
     async fn synthesize(&self, request: &TtsRequest) -> HermesResult<TtsResponse> {
@@ -1808,9 +2190,368 @@ mod tests {
         assert!(relay_available("gemini", true, false));
         assert!(relay_available("command", false, true));
         assert!(!relay_available("command", true, false));
+        assert!(relay_available("edge", false, true));
+        assert!(relay_available("edge-tts", false, true));
+        assert!(!relay_available("edge", true, false));
         assert!(!relay_available("unknown", false, true));
         assert!(!relay_available("unknown", true, false));
         assert!(!relay_available("unknown", true, true));
+    }
+
+    fn square(rate: usize, millis: usize, amplitude: i16) -> Vec<i16> {
+        let frames = rate * millis / 1000;
+        (0..frames)
+            .map(|index| {
+                if index % 2 == 0 {
+                    amplitude
+                } else {
+                    -amplitude
+                }
+            })
+            .collect()
+    }
+
+    fn edge_sentence_clip(rate: usize) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
+        let words = square(rate, 1_000, 3_000);
+        let soft_end = square(rate, 100, 150);
+        let mut clip = vec![0_i16; rate / 5];
+        clip.extend_from_slice(&words);
+        clip.extend_from_slice(&soft_end);
+        clip.resize(clip.len() + rate * 9 / 10, 0);
+        (clip, words, soft_end)
+    }
+
+    #[test]
+    fn an_edge_sentence_clip_keeps_a_sentence_pause_but_loses_the_rest() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, words, soft_end) = edge_sentence_clip(units);
+        let trimmed = trim_clip_silence(&clip, rate);
+
+        // 50 ms of lead, the words, and 350 ms of tail: 1.5 s of a 2.2 s clip.
+        assert_eq!(trimmed.len(), 36_000);
+        assert!(trimmed[..1_200].iter().all(|&sample| sample == 0));
+        assert_eq!(&trimmed[1_200..25_200], words.as_slice());
+        assert_eq!(&trimmed[25_200..27_600], soft_end.as_slice());
+        assert_eq!(trimmed[27_600..].len(), 8_400);
+        assert!(trimmed[27_600..].iter().all(|&sample| sample == 0));
+
+        // An all-silent clip is left alone.
+        let silent = vec![0_i16; 5_000];
+        assert_eq!(trim_clip_silence(&silent, rate), silent);
+    }
+
+    #[test]
+    fn only_edge_wav_responses_lose_the_silence_around_their_words() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let wav = build_wav_pcm16(&clip, rate, 1).unwrap();
+        let response = |provider: &str| TtsResponse {
+            audio: wav.clone(),
+            format: AudioFormat::Wav,
+            content_type: None,
+            sample_rate: Some(rate),
+            provider: provider.to_owned(),
+        };
+
+        let edge = response("edge").with_sentence_pacing();
+        assert!(edge.audio.len() < wav.len());
+        assert_eq!(edge.format, AudioFormat::Wav);
+        // Another provider's clip is not ours to cut.
+        let other = response("kokoro").with_sentence_pacing();
+        assert_eq!(other.audio, wav);
+    }
+
+    /// The 36_000 samples `edge_sentence_clip` keeps once it is paced: 50 ms
+    /// of lead, the words with their soft end, and 350 ms of tail.
+    fn paced_clip(clip: &[i16]) -> Vec<i16> {
+        clip[3_600..39_600].to_vec()
+    }
+
+    #[test]
+    fn a_raw_pcm16_edge_clip_is_trimmed_only_at_a_known_sample_rate() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let bytes: Vec<u8> = clip.iter().copied().flat_map(i16::to_le_bytes).collect();
+        let response = |sample_rate: Option<u32>| TtsResponse {
+            audio: bytes.clone(),
+            format: AudioFormat::Pcm16,
+            content_type: None,
+            sample_rate,
+            provider: "edge".to_owned(),
+        };
+
+        let paced = response(Some(rate)).with_sentence_pacing();
+        assert_eq!(paced.format, AudioFormat::Pcm16);
+        assert_eq!(paced.audio.len(), 36_000 * 2);
+        // The rate of raw samples is not in the bytes, so without one the
+        // clip is kept as it is.
+        assert_eq!(response(None).with_sentence_pacing().audio, bytes);
+    }
+
+    #[test]
+    fn a_wav_that_declares_no_samples_is_left_alone() {
+        let wav = build_wav_pcm16(&[3_000_i16; 2_400], 24_000, 1).unwrap();
+        let mut hollow = wav.clone();
+        hollow[40..].fill(0);
+        let response = TtsResponse {
+            audio: hollow.clone(),
+            format: AudioFormat::Wav,
+            content_type: None,
+            sample_rate: Some(24_000),
+            provider: "edge".to_owned(),
+        };
+        assert_eq!(response.with_sentence_pacing().audio, hollow);
+    }
+
+    #[test]
+    fn a_wav_streamed_to_a_pipe_is_read_to_its_end() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let wav = build_wav_pcm16(&clip, rate, 1).unwrap();
+        let mut streamed = Vec::with_capacity(wav.len() + 24);
+        streamed.extend_from_slice(&wav[..36]);
+        // The sizes a muxer leaves behind when it cannot seek back to them.
+        streamed[4..8].fill(0);
+        streamed.extend_from_slice(b"LIST");
+        streamed.extend_from_slice(&0_u32.to_le_bytes());
+        streamed.extend_from_slice(b"INFOISFT");
+        streamed.extend_from_slice(&4_u32.to_le_bytes());
+        streamed.extend_from_slice(b"Lavf");
+        streamed.extend_from_slice(b"data");
+        streamed.extend_from_slice(&0_u32.to_le_bytes());
+        streamed.extend_from_slice(&wav[44..]);
+        assert!(parse_wav_header(&streamed).is_err());
+
+        let (samples, sample_rate) = piped_wav_samples(&streamed).unwrap();
+        assert_eq!(sample_rate, rate);
+        assert_eq!(samples, clip);
+        assert_eq!(
+            paced_decode(&streamed).unwrap().0,
+            build_wav_pcm16(&paced_clip(&clip), rate, 1).unwrap()
+        );
+
+        // Nothing to read answers no samples.
+        assert!(piped_wav_samples(b"ID3 not a wave file at all").is_none());
+        let stereo = build_wav_pcm16(&[3_000_i16; 2_400], rate, 2).unwrap();
+        assert!(piped_wav_samples(&stereo).is_none());
+        let quiet = build_wav_pcm16(&[0_i16; 2_400], rate, 1).unwrap();
+        assert!(paced_decode(&quiet).is_none());
+    }
+
+    #[test]
+    fn paced_edge_clips_join_into_one_clip_of_the_same_audio() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let paced = paced_clip(&clip);
+        let first = TtsResponse {
+            audio: build_wav_pcm16(&paced, rate, 1).unwrap(),
+            format: AudioFormat::Wav,
+            content_type: None,
+            sample_rate: Some(rate),
+            provider: "edge".to_owned(),
+        };
+        let second = TtsResponse {
+            audio: build_wav_pcm16(&paced[24_000..], rate, 1).unwrap(),
+            ..first.clone()
+        };
+        let joined = join_paced_clips(&[first.clone(), second]).unwrap();
+        assert_eq!(joined.provider, "edge");
+        assert_eq!(joined.sample_rate, Some(rate));
+        let expected: Vec<i16> = [paced.as_slice(), &paced[24_000..]].concat();
+        assert_eq!(joined.audio, build_wav_pcm16(&expected, rate, 1).unwrap());
+        assert_eq!(
+            join_paced_clips(std::slice::from_ref(&first)),
+            Some(first.clone())
+        );
+
+        // One clip of another rate or format cannot be joined to it.
+        let slower = TtsResponse {
+            audio: build_wav_pcm16(&paced, 16_000, 1).unwrap(),
+            ..first.clone()
+        };
+        assert!(join_paced_clips(&[first.clone(), slower]).is_none());
+        let compressed = TtsResponse {
+            audio: vec![0xff, 0xfb],
+            format: AudioFormat::Mp3,
+            content_type: None,
+            sample_rate: None,
+            provider: "edge".to_owned(),
+        };
+        assert!(join_paced_clips(&[first.clone(), compressed.clone()]).is_none());
+        assert!(join_paced_clips(&[compressed]).is_none());
+        assert!(join_paced_clips(&[]).is_none());
+
+        // Raw samples join as bytes.
+        let raw = TtsResponse {
+            audio: vec![1, 0, 2, 0],
+            format: AudioFormat::Pcm16,
+            content_type: None,
+            sample_rate: Some(rate),
+            provider: "edge".to_owned(),
+        };
+        let joined = join_paced_clips(&[raw.clone(), raw]).unwrap();
+        assert_eq!(joined.audio, vec![1, 0, 2, 0, 1, 0, 2, 0]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_mp3_edge_clip_is_decoded_and_paced_through_ffmpeg() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let padded = build_wav_pcm16(&clip, rate, 1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let padded_path = directory.path().join("padded.wav");
+        let received = directory.path().join("received.mp3");
+        std::fs::write(&padded_path, &padded).unwrap();
+        let executable = |path: &Path, body: String| {
+            std::fs::write(path, body).unwrap();
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(path, permissions).unwrap();
+        };
+        let decoder = directory.path().join("ffmpeg");
+        executable(
+            &decoder,
+            format!(
+                "#!/bin/sh\ncat > \"{}\"\ncat \"{}\"\n",
+                received.display(),
+                padded_path.display()
+            ),
+        );
+        let mp3 = TtsResponse {
+            audio: b"ID3\x04\x00not really audio".to_vec(),
+            format: AudioFormat::Mp3,
+            content_type: Some(AudioFormat::Mp3.mime_type().to_owned()),
+            sample_rate: None,
+            provider: "edge".to_owned(),
+        };
+
+        // Without a decoder the encoded clip is kept as it is.
+        assert_eq!(pace_edge_audio(mp3.clone(), None).await, mp3);
+        let missing = Path::new("/nonexistent/ffmpeg");
+        assert_eq!(pace_edge_audio(mp3.clone(), Some(missing)).await, mp3);
+
+        let paced = pace_edge_audio(mp3.clone(), Some(&decoder)).await;
+        assert_eq!(paced.provider, "edge");
+        assert_eq!(paced.format, AudioFormat::Wav);
+        assert_eq!(paced.content_type.as_deref(), Some("audio/wav"));
+        assert_eq!(paced.sample_rate, Some(rate));
+        assert_eq!(
+            paced.audio,
+            build_wav_pcm16(&paced_clip(&clip), rate, 1).unwrap()
+        );
+        assert_eq!(std::fs::read(&received).unwrap(), mp3.audio);
+
+        // Another provider's clip is not decoded at all.
+        let other = TtsResponse {
+            provider: "kokoro".to_owned(),
+            ..mp3.clone()
+        };
+        assert_eq!(pace_edge_audio(other.clone(), Some(&decoder)).await, other);
+
+        // A decoder that fails leaves the clip alone.
+        let failing = directory.path().join("failing");
+        executable(&failing, "#!/bin/sh\nexit 3\n".to_owned());
+        assert_eq!(pace_edge_audio(mp3.clone(), Some(&failing)).await, mp3);
+    }
+
+    type RecordedTtsCall = (String, String, Option<String>);
+
+    struct RecordingEdgeProvider {
+        clip: Vec<u8>,
+        calls: std::sync::Arc<Mutex<Vec<RecordedTtsCall>>>,
+    }
+
+    #[async_trait]
+    impl TtsProvider for RecordingEdgeProvider {
+        fn name(&self) -> &str {
+            "edge"
+        }
+
+        async fn synthesize(&self, _request: &TtsRequest) -> HermesResult<TtsResponse> {
+            Ok(TtsResponse {
+                audio: self.clip.clone(),
+                format: AudioFormat::Wav,
+                content_type: None,
+                sample_rate: Some(24_000),
+                provider: "edge".to_owned(),
+            })
+        }
+
+        async fn synthesize_with_previous(
+            &self,
+            request: &TtsRequest,
+            previous_text: &str,
+        ) -> HermesResult<TtsResponse> {
+            self.calls.lock().unwrap().push((
+                request.text.clone(),
+                previous_text.to_owned(),
+                request.voice.clone(),
+            ));
+            self.synthesize(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn sentence_synthesis_carries_the_sentence_before_it_and_the_request_shape() {
+        let rate = 24_000_u32;
+        let units = usize::try_from(rate).unwrap();
+        let (clip, _, _) = edge_sentence_clip(units);
+        let padded = build_wav_pcm16(&clip, rate, 1).unwrap();
+        let provider = RecordingEdgeProvider {
+            clip: padded.clone(),
+            calls: std::sync::Arc::new(Mutex::new(Vec::new())),
+        };
+        let template = TtsRequest {
+            voice: Some("edge-voice".to_owned()),
+            model: Some("edge-model".to_owned()),
+            speed: Some(1.5),
+            ..TtsRequest::new("replaced by every chunk")
+        };
+        let chunks = ["First sentence.", "Second sentence."].map(str::to_owned);
+
+        let responses = synthesize_paced_sentences(&chunks, &template, &provider, "Before.", None)
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 2);
+        assert!(
+            responses
+                .iter()
+                .all(|response| response.audio.len() < padded.len())
+        );
+        let voice = Some("edge-voice".to_owned());
+        assert_eq!(
+            provider.calls.lock().unwrap().clone(),
+            [
+                (
+                    "First sentence.".to_owned(),
+                    "Before.".to_owned(),
+                    voice.clone()
+                ),
+                (
+                    "Second sentence.".to_owned(),
+                    "First sentence.".to_owned(),
+                    voice
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_provider_reports_the_runtime_it_backs() {
+        let provider =
+            CommandTtsProvider::new("/bin/echo", vec!["{text}".to_owned()], AudioFormat::Pcm16);
+        assert_eq!(provider.name(), "command-tts");
+        let edge = provider.with_provider_name("edge");
+        assert_eq!(edge.name(), "edge");
     }
 
     #[test]

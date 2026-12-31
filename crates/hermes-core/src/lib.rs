@@ -164,7 +164,7 @@ pub use voice_transcripts::{
 };
 pub use xai_retirement::{
     ApplyResult, MIGRATION_GUIDE_URL, RETIREMENT_DATE, RetirementIssue, apply_migration,
-    find_retired_xai_refs, find_retired_xai_refs_in_file, format_issue,
+    find_retired_xai_refs, find_retired_xai_refs_in_file, format_issue, guide_urls,
 };
 pub use yaml::reject_yaml_aliases;
 

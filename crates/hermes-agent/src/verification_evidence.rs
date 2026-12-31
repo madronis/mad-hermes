@@ -215,6 +215,10 @@ fn run_git(
         .arg(root)
         .arg("-c")
         .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("maintenance.auto=0")
+        .arg("-c")
+        .arg("gc.auto=0")
         .args(arguments)
         .env_clear();
     for (key, value) in inherited {

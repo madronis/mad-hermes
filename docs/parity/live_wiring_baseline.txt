@@ -13,7 +13,6 @@ hermes-agent::memory_provider_surface
 hermes-agent::outage_budget_and_clock_parity
 hermes-agent::prompt_cache_miss
 hermes-agent::replay_repetition_and_schema
-hermes-agent::route_runtime_snapshot
 hermes-agent::subagent_missed_steer_and_call_id_parity
 hermes-agent::subagent_receipt_rotation_and_rules_parity
 hermes-agent::subagent_resume_and_delegation

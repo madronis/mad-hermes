@@ -2361,15 +2361,19 @@ const TYPED_PLATFORM_BLOCK_KEYS: [&str; 10] = [
 /// Core ran the adapter for a home whose `platforms.<slug>` block is on, that
 /// satisfies one of `credential_sets`, or whose `hermes-<slug>` toolset another
 /// platform selected; the catalog plugin of the same name owns the platform
-/// from config v66 on.
+/// from its `left_at` config version on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeftCoreLabsPlatform {
     /// Catalog plugin slug and `platforms.<slug>` config block key.
     pub slug: &'static str,
     /// Operator-facing label used by the migration notice.
     pub label: &'static str,
+    /// The config version this platform left core at (upstream `left_at`):
+    /// a gateway record stamped below it proves core-era use. `irc` left at
+    /// the v68 step that records it; `raft`, `simplex`, and `sms` left at 66.
+    pub left_at: u64,
     /// Whether this Rust build still ships the platform's built-in adapter the
-    /// way upstream core did (`raft` does not, `simplex` and `sms` do).
+    /// way upstream core did (`raft` does not, `simplex`, `sms`, and `irc` do).
     pub shipped_in_rust_core: bool,
     /// Credential sets in the upstream `platform_in_use` shape: one set proves
     /// core-era use when every `(config field, env var)` pair in it is
@@ -2391,17 +2395,19 @@ impl LeftCoreLabsPlatform {
     }
 }
 
-/// The Labs platforms that left core at config v66, in catalog order.
+/// The Labs platforms that left core (Raft, SimpleX Chat, and SMS at config
+/// v66; IRC at v68), in catalog order.
 ///
 /// A `static`, so descriptors handed out with findings keep `'static`
 /// references instead of copying per call.
-pub static LEFT_CORE_LABS_PLATFORMS: [LeftCoreLabsPlatform; 3] = [
+pub static LEFT_CORE_LABS_PLATFORMS: [LeftCoreLabsPlatform; 4] = [
     // Raft: core ran the adapter on RAFT_PROFILE alone; nothing secret, and
     // `platforms.raft.enabled` alone also opted a home in. This Rust build does
     // not bundle the adapter.
     LeftCoreLabsPlatform {
         slug: "raft",
         label: "Raft",
+        left_at: 66,
         shipped_in_rust_core: false,
         credential_sets: &[&[("bridge_token", "RAFT_PROFILE")], &[("enabled", "")]],
     },
@@ -2410,6 +2416,7 @@ pub static LEFT_CORE_LABS_PLATFORMS: [LeftCoreLabsPlatform; 3] = [
     LeftCoreLabsPlatform {
         slug: "simplex",
         label: "SimpleX Chat",
+        left_at: 66,
         shipped_in_rust_core: true,
         credential_sets: &[&[("ws_url", "SIMPLEX_WS_URL")]],
     },
@@ -2420,12 +2427,24 @@ pub static LEFT_CORE_LABS_PLATFORMS: [LeftCoreLabsPlatform; 3] = [
     LeftCoreLabsPlatform {
         slug: "sms",
         label: "SMS (Twilio)",
+        left_at: 66,
         shipped_in_rust_core: true,
         credential_sets: &[&[
             ("", "TWILIO_ACCOUNT_SID"),
             ("api_key", "TWILIO_AUTH_TOKEN"),
             ("", "TWILIO_PHONE_NUMBER"),
         ]],
+    },
+    // IRC: server and channel ran both the adapter and the standalone sender
+    // (the nickname has a default). The built-in relay adapter still ships in
+    // `hermes-platforms`; the v68 migration step records a home core ran it
+    // for, so the `irc` Labs plugin installs once.
+    LeftCoreLabsPlatform {
+        slug: "irc",
+        label: "IRC",
+        left_at: 68,
+        shipped_in_rust_core: true,
+        credential_sets: &[&[("server", "IRC_SERVER"), ("channel", "IRC_CHANNEL")]],
     },
 ];
 
@@ -2697,22 +2716,20 @@ pub fn gateway_ran_platform(home: &Path, profile: &str, platform: &str) -> bool 
     )
 }
 
-const LEFT_CORE_LABS_CONFIG_VERSION: u64 = 66;
-
 fn core_ran_gateway_record(
     record: &Value,
     profile: &str,
     own_platforms: bool,
-    platform: &str,
+    platform: &LeftCoreLabsPlatform,
     plugin_already_selected: bool,
 ) -> bool {
     gateway_platform_entries(record, profile, own_platforms)
         .into_iter()
-        .find(|(key, _)| platform_name_from_gateway_key(key) == platform)
+        .find(|(key, _)| platform_name_from_gateway_key(key) == platform.slug)
         .is_some_and(|(_, entry)| {
             crate::plugins::core_ran_platform_record(
                 entry,
-                LEFT_CORE_LABS_CONFIG_VERSION,
+                platform.left_at,
                 plugin_already_selected,
             )
         })
@@ -2721,7 +2738,7 @@ fn core_ran_gateway_record(
 fn core_gateway_ran_platform(
     home: &Path,
     profile: &str,
-    platform: &str,
+    platform: &LeftCoreLabsPlatform,
     plugin_already_selected: bool,
 ) -> bool {
     if let Some(record) = read_gateway_record(&home.join(GATEWAY_RECORD_FILENAME))
@@ -2955,7 +2972,7 @@ fn left_core_labs_platform_evidence(
     if core_gateway_ran_platform(
         home,
         profile,
-        platform.slug,
+        platform,
         platform_plugin_selected(document, platform.slug),
     ) {
         evidence.push(format!(
@@ -4538,28 +4555,122 @@ mod tests {
     }
 
     #[test]
+    fn left_core_labs_irc_in_use_matches_what_core_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        let irc_env: &[(&str, &str)] = &[
+            ("IRC_SERVER", "irc.example.org"),
+            ("IRC_CHANNEL", "#hermes"),
+        ];
+        let server_only_env: &[(&str, &str)] = &[("IRC_SERVER", "irc.example.org")];
+
+        // Every row of the upstream `test_left_core_irc.py` `in_use` table,
+        // plus the `extra:` nesting the predicate reads: server and channel
+        // together ran both the adapter and the standalone sender, so one
+        // alone is not use.
+        let cases: &[PlatformCase<'_>] = &[
+            ("both credentials together", "", irc_env, true),
+            (
+                "enabled true",
+                "platforms:\n  irc:\n    enabled: true\n",
+                &[],
+                true,
+            ),
+            (
+                "server and channel under extra",
+                "platforms:\n  irc:\n    extra: {server: irc.example.org, channel: '#hermes'}\n",
+                &[],
+                true,
+            ),
+            (
+                "server from config with the channel from the environment",
+                "platforms:\n  irc:\n    extra: {server: irc.example.org}\n",
+                &[("IRC_CHANNEL", "#hermes")],
+                true,
+            ),
+            ("single IRC credential", "", server_only_env, false),
+            (
+                "toolset selected for another platform",
+                "platform_toolsets:\n  telegram: [hermes-irc]\n",
+                &[],
+                true,
+            ),
+            ("nothing configured", "", &[], false),
+            (
+                "own toolset row is not use",
+                "platform_toolsets:\n  irc: [hermes-irc]\n",
+                &[],
+                false,
+            ),
+            (
+                "enabled false with credentials",
+                "platforms:\n  irc:\n    enabled: false\n",
+                irc_env,
+                false,
+            ),
+            (
+                "disabled by core-era key",
+                "plugins:\n  disabled: [platforms/irc]\n",
+                irc_env,
+                false,
+            ),
+            (
+                "disabled by manifest name",
+                "plugins:\n  disabled: [irc-platform]\n",
+                irc_env,
+                false,
+            ),
+        ];
+
+        for (name, config_text, env, in_use) in cases {
+            write_case_config(&config, config_text);
+            let env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let findings =
+                left_core_labs_findings(&config, &home, "default", |key| env.get(key).cloned());
+            assert_case_findings(name, &findings, "irc", *in_use);
+        }
+    }
+
+    #[test]
     fn left_core_labs_descriptors_pin_what_the_rust_build_ships() {
         let shipped: BTreeMap<&str, bool> = LEFT_CORE_LABS_PLATFORMS
             .iter()
             .map(|platform| (platform.slug, platform.shipped_in_rust_core))
             .collect();
-        // `raft` is not bundled in this Rust build; `simplex` and `sms` still
-        // ship built-in adapters in `hermes-platforms`.
+        // `raft` is not bundled in this Rust build; `simplex`, `sms`, and
+        // `irc` still ship built-in adapters in `hermes-platforms`.
         assert_eq!(shipped.get("raft"), Some(&false));
         assert_eq!(shipped.get("simplex"), Some(&true));
         assert_eq!(shipped.get("sms"), Some(&true));
+        assert_eq!(shipped.get("irc"), Some(&true));
         for platform in &LEFT_CORE_LABS_PLATFORMS {
             assert_ne!(platform.credential_sets.len(), 0);
             for set in platform.credential_sets {
                 assert_ne!(set.len(), 0);
             }
         }
+        // The v66 release moved Raft, SimpleX Chat, and SMS; the v68 step
+        // records IRC. A gateway record stamped at or past a platform's own
+        // `left_at` no longer proves core-era use.
+        let left_at: BTreeMap<&str, u64> = LEFT_CORE_LABS_PLATFORMS
+            .iter()
+            .map(|platform| (platform.slug, platform.left_at))
+            .collect();
+        assert_eq!(left_at.get("raft"), Some(&66));
+        assert_eq!(left_at.get("simplex"), Some(&66));
+        assert_eq!(left_at.get("sms"), Some(&66));
+        assert_eq!(left_at.get("irc"), Some(&68));
         assert_eq!(
             LEFT_CORE_LABS_PLATFORMS
                 .iter()
                 .map(|platform| platform.label)
                 .collect::<Vec<_>>(),
-            vec!["Raft", "SimpleX Chat", "SMS (Twilio)"]
+            vec!["Raft", "SimpleX Chat", "SMS (Twilio)", "IRC"]
         );
     }
 
@@ -4825,6 +4936,21 @@ mod tests {
             )
             .unwrap();
             assert!(gateway_ran_platform(&home, "default", "simplex"));
+            let findings = left_core_labs_findings(&config, &home, "default", |_| None);
+            assert_eq!(!findings.is_empty(), expected, "entry: {entry}");
+        }
+
+        // IRC left core one release later: its own records stop proving core
+        // use at config v68, while a v67 record still does.
+        for (entry, expected) in [
+            (r#"{"config_version":67}"#, true),
+            (r#"{"config_version":68}"#, false),
+        ] {
+            fs::write(
+                home.join(GATEWAY_RECORD_FILENAME),
+                format!(r#"{{"platforms":{{"irc":{entry}}}}}"#),
+            )
+            .unwrap();
             let findings = left_core_labs_findings(&config, &home, "default", |_| None);
             assert_eq!(!findings.is_empty(), expected, "entry: {entry}");
         }

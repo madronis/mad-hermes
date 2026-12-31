@@ -18,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::plugin_loadable_check::{DesktopEntrySyntax, check_desktop_entry_syntax};
 use crate::plugin_surface::PluginUpdateSurface;
 use crate::support::{
     acquire_exclusive_lock, atomic_write_private, normalize_sha256_hex, read_file_bounded,
@@ -4266,6 +4267,19 @@ impl PluginManager {
         let source_verified = self
             .guard
             .verify_plugin_dir_inventory(source_dir, &manifest)?;
+        // A desktop entry the app's loader could never load - invalid
+        // JavaScript or an import outside its map - fails the install before
+        // anything is staged. A missing or unrunnable Node only warns.
+        match check_desktop_entry_syntax(source_dir) {
+            DesktopEntrySyntax::Absent | DesktopEntrySyntax::Parsed { .. } => {}
+            DesktopEntrySyntax::Skipped { warning, .. } => {
+                tracing::warn!("{warning}");
+            }
+            DesktopEntrySyntax::Refused { reason, .. }
+            | DesktopEntrySyntax::Invalid { reason, .. } => {
+                return Err(HermesError::Validation(reason));
+            }
+        }
         if let Some(expected_name) = expected_name
             && manifest.name != expected_name
         {

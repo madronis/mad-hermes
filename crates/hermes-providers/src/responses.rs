@@ -48,6 +48,37 @@ const MAX_RETRY_WALL_CLOCK: Duration = Duration::from_secs(120);
 /// Short cooldown applied to a rejected credential while live reload may heal it.
 const AUTH_REJECTION_COOLDOWN: Duration = Duration::from_secs(30);
 
+fn reasoning_issuer_kind(base_url: &str) -> String {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            let origin = match url.port() {
+                Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                None => format!("{}://{host}", url.scheme()),
+            };
+            Some(origin)
+        })
+        .unwrap_or_else(|| base_url.trim().trim_end_matches('/').to_ascii_lowercase())
+}
+
+fn stamp_reasoning_issuer(message: &mut Message, issuer_kind: &str) {
+    for item in message
+        .display_metadata
+        .as_mut()
+        .and_then(|metadata| metadata.get_mut("codex_reasoning_items"))
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && let Some(object) = item.as_object_mut()
+        {
+            object.insert("_issuer_kind".to_owned(), json!(issuer_kind));
+        }
+    }
+}
+
 fn retry_window_allows(elapsed: Duration, delay: Duration) -> bool {
     elapsed < MAX_RETRY_WALL_CLOCK
         && elapsed
@@ -225,7 +256,7 @@ impl OpenAiResponsesProvider {
             model,
             body.get("stream").and_then(Value::as_bool) == Some(true),
         );
-        let result = self
+        let mut result = self
             .send_once_inner(
                 model,
                 body,
@@ -236,6 +267,12 @@ impl OpenAiResponsesProvider {
                 pinned_endpoint,
             )
             .await;
+        if let Ok(response) = &mut result {
+            stamp_reasoning_issuer(
+                &mut response.message,
+                &reasoning_issuer_kind(&self.endpoint),
+            );
+        }
         match &result {
             Ok(_) => timing.record_refusal_if_present(),
             Err(error) => {
@@ -804,7 +841,10 @@ fn request_body_with_options(
     if !instructions.is_empty() {
         body.insert("instructions".to_owned(), json!(instructions));
     }
-    body.insert("input".to_owned(), Value::Array(input_items(request)?));
+    body.insert(
+        "input".to_owned(),
+        Value::Array(input_items(request, base_url)?),
+    );
     body.insert("stream".to_owned(), Value::Bool(request.stream));
     if let Some(max_tokens) = request.max_tokens {
         body.insert("max_output_tokens".to_owned(), json!(max_tokens));
@@ -860,7 +900,7 @@ fn responses_response_format(response_format: &Value) -> Value {
     Value::Object(format)
 }
 
-fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+fn input_items(request: &ChatRequest, base_url: Option<&str>) -> Result<Vec<Value>, ProviderError> {
     let mut input = Vec::new();
     // A stored compound tool id (`call_xxx|fc_yyy`) replays as the one wire
     // `call_id` both sides of the pair share; the `fc_` item ids it produced
@@ -883,6 +923,7 @@ fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
             }
             Role::Assistant => {
                 reject_unsupported_images(message)?;
+                input.extend(replay_reasoning_items(message, base_url));
                 if !message.content.is_empty() || message.tool_calls.is_empty() {
                     input.push(json!({"role": "assistant", "content": message.content}));
                 }
@@ -901,6 +942,45 @@ fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         }
     }
     Ok(input)
+}
+
+fn requires_reasoning_text(base_url: Option<&str>) -> bool {
+    base_url
+        .and_then(|base| Url::parse(base).ok())
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+}
+
+fn replay_reasoning_items(message: &Message, base_url: Option<&str>) -> Vec<Value> {
+    let needs_text = requires_reasoning_text(base_url);
+    let issuer_kind = base_url.map(reasoning_issuer_kind);
+    message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("codex_reasoning_items"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && item.get("_issuer_kind").and_then(Value::as_str) == issuer_kind.as_deref()
+        })
+        .map(|item| {
+            let mut wire = item.clone();
+            if let Some(object) = wire.as_object_mut() {
+                for private in ["id", "_issuer_kind", "_issuer_model", "_codex_output_index"] {
+                    object.remove(private);
+                }
+                if needs_text {
+                    object.insert(
+                        "content".to_owned(),
+                        json!([{"type": "reasoning_text", "text": " "}]),
+                    );
+                }
+            }
+            wire
+        })
+        .collect()
 }
 
 fn user_content_parts(message: &Message) -> Result<Vec<Value>, ProviderError> {
@@ -1403,8 +1483,23 @@ fn parse_response_impl(
         .and_then(Value::as_str)
         .unwrap_or(default_model)
         .to_owned();
+    let mut message = Message::assistant(content, reasoning, tool_calls);
+    let reasoning_items = output
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !reasoning_items.is_empty() {
+        message
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                "codex_reasoning_items".to_owned(),
+                Value::Array(reasoning_items),
+            );
+    }
     Ok(ChatResponse {
-        message: Message::assistant(content, reasoning, tool_calls),
+        message,
         usage: parse_usage(value.get("usage")),
         finish_reason,
         model,
@@ -2641,6 +2736,99 @@ mod tests {
         assert_eq!(input[2]["output"], "answer");
         assert_eq!(input[3]["call_id"], "call_abc");
         assert_eq!(input[3]["output"], "answer");
+    }
+
+    #[test]
+    fn reasoning_replay_precedes_the_next_tool_step_and_host_placeholder_is_scoped() {
+        let mut req = request(false);
+        let mut assistant = Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: "call-reasoned".to_owned(),
+                name: "lookup".to_owned(),
+                arguments: json!({}),
+            }],
+        );
+        let reasoning_item = |base_url: &str| {
+            json!({
+                "type": "reasoning",
+                "id": "reasoning-item",
+                "encrypted_content": "opaque",
+                "summary": [],
+                "_issuer_kind": reasoning_issuer_kind(base_url)
+            })
+        };
+        assistant.display_metadata = Some(serde_json::Map::from_iter([(
+            "codex_reasoning_items".to_owned(),
+            json!([
+                reasoning_item("https://api.deepseek.com"),
+                reasoning_item("https://api.openai.com/v1"),
+                reasoning_item("https://tenant.openai.azure.us/openai/v1"),
+                reasoning_item("https://relay.invalid/deepseek/v1"),
+                {
+                    "type": "reasoning",
+                    "id": "foreign-item",
+                    "encrypted_content": "foreign",
+                    "summary": [],
+                    "_issuer_kind": "https://foreign.invalid"
+                },
+                {
+                    "type": "reasoning",
+                    "id": "legacy-unscoped-item",
+                    "encrypted_content": "legacy",
+                    "summary": []
+                }
+            ]),
+        )]));
+        req.messages = vec![
+            Message::user("run it"),
+            assistant,
+            Message::tool_result("call-reasoned", "lookup", "answer"),
+            Message::user("continue"),
+        ];
+        for (base_url, expected_content) in [
+            (
+                "https://api.deepseek.com",
+                Some(json!([{"type": "reasoning_text", "text": " "}])),
+            ),
+            ("https://api.openai.com/v1", None),
+            ("https://tenant.openai.azure.us/openai/v1", None),
+            ("https://relay.invalid/deepseek/v1", None),
+        ] {
+            let body = request_body_with_options(&req, Some(base_url), None).unwrap();
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 5);
+            assert_eq!(input[0]["role"], "user");
+            assert_eq!(input[1]["type"], "reasoning");
+            assert_eq!(input[1]["encrypted_content"], "opaque");
+            assert_eq!(input[1].get("id"), None);
+            assert_eq!(input[1].get("_issuer_kind"), None);
+            assert_eq!(input[1].get("content"), expected_content.as_ref());
+            assert_eq!(input[2]["type"], "function_call");
+            assert_eq!(input[3]["type"], "function_call_output");
+            assert_eq!(input[4]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn captured_reasoning_items_receive_the_current_endpoint_issuer() {
+        let mut message = Message::assistant("answer", None, Vec::new());
+        message.display_metadata = Some(serde_json::Map::from_iter([(
+            "codex_reasoning_items".to_owned(),
+            json!([{
+                "type": "reasoning",
+                "id": "private-item",
+                "summary": [],
+                "_issuer_kind": "https://stale.invalid"
+            }]),
+        )]));
+        stamp_reasoning_issuer(&mut message, "https://api.openai.com");
+        let items = message.display_metadata.as_ref().unwrap()["codex_reasoning_items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["_issuer_kind"], "https://api.openai.com");
     }
 
     #[test]

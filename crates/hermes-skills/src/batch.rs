@@ -3914,12 +3914,15 @@ mod tests {
             "print('hi')\n"
         );
         assert_eq!(
-            manager
-                .find_skill("probe-skill")
-                .unwrap()
-                .map(|record| record.path)
-                .unwrap(),
-            orphan.join(SKILL_FILE)
+            fs::canonicalize(
+                manager
+                    .find_skill("probe-skill")
+                    .unwrap()
+                    .map(|record| record.path)
+                    .unwrap(),
+            )
+            .unwrap(),
+            fs::canonicalize(orphan.join(SKILL_FILE)).unwrap()
         );
     }
 

@@ -271,6 +271,140 @@ pub fn reinstall_runtime_snapshot(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortSource {
+    PrimaryUser,
+    FallbackSwap(u64),
+    Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VoiceSnapshot {
+    live: Option<String>,
+    source: EffortSource,
+}
+
+/// Reasoning effort saved for the primary route and changed by temporary
+/// fallback and voice turns. The outer option records whether a snapshot is
+/// active; the inner option preserves an explicit absence of effort.
+#[allow(clippy::option_option)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningRuntime {
+    live: Option<String>,
+    primary: Option<Option<String>>,
+    fallback_assigned: Option<Option<String>>,
+    voice_live: Option<VoiceSnapshot>,
+    source: EffortSource,
+    next_fallback_token: u64,
+}
+
+impl ReasoningRuntime {
+    /// Snapshot the primary route, including an effort of `None`.
+    #[must_use]
+    pub fn new(live: Option<String>) -> Self {
+        Self {
+            primary: Some(live.clone()),
+            live,
+            fallback_assigned: None,
+            voice_live: None,
+            source: EffortSource::PrimaryUser,
+            next_fallback_token: 0,
+        }
+    }
+
+    /// Effort the next request must carry.
+    #[must_use]
+    pub fn current(&self) -> Option<&str> {
+        self.live.as_deref()
+    }
+
+    fn durable(&self) -> Option<String> {
+        let source = if self.source == EffortSource::Voice {
+            self.voice_live
+                .as_ref()
+                .map_or(EffortSource::PrimaryUser, |saved| saved.source)
+        } else {
+            self.source
+        };
+        match source {
+            EffortSource::PrimaryUser if self.source == EffortSource::Voice => self
+                .voice_live
+                .as_ref()
+                .and_then(|saved| saved.live.clone()),
+            EffortSource::PrimaryUser => self.live.clone(),
+            EffortSource::FallbackSwap(_) | EffortSource::Voice => {
+                self.primary.as_ref().and_then(Option::clone)
+            }
+        }
+    }
+
+    /// Record an effort explicitly chosen by the user. During fallback it is
+    /// kept on restore; a voice override is handled by the voice methods below.
+    pub fn set_user_effort(&mut self, effort: Option<String>) {
+        self.live = effort;
+        self.source = EffortSource::PrimaryUser;
+        if self.fallback_assigned.is_none() {
+            self.primary = Some(self.live.clone());
+        }
+    }
+
+    /// Begin a fallback with its freshly resolved effort.
+    pub fn begin_fallback(&mut self, effort: Option<String>) {
+        if self.fallback_assigned.is_some() && self.source == EffortSource::PrimaryUser {
+            self.primary = Some(self.live.clone());
+        }
+        self.next_fallback_token = self.next_fallback_token.saturating_add(1);
+        self.live.clone_from(&effort);
+        self.fallback_assigned = Some(effort);
+        self.source = EffortSource::FallbackSwap(self.next_fallback_token);
+    }
+
+    /// Restore the session effort, dropping a route-derived fallback override
+    /// while preserving an explicit user choice made during fallback.
+    pub fn restore_primary(&mut self) {
+        let restored = self.durable();
+        let voice = self.voice_live.take();
+        let voice_effort = (self.source == EffortSource::Voice).then(|| self.live.clone());
+        self.live.clone_from(&restored);
+        self.primary = Some(restored.clone());
+        self.fallback_assigned = None;
+        self.source = EffortSource::PrimaryUser;
+        if voice.is_some() {
+            self.voice_live = Some(VoiceSnapshot {
+                live: restored,
+                source: EffortSource::PrimaryUser,
+            });
+            if let Some(voice_effort) = voice_effort {
+                self.live = voice_effort;
+                self.source = EffortSource::Voice;
+            }
+        }
+    }
+
+    /// Apply a one-turn voice override without making it durable.
+    pub fn begin_voice(&mut self, effort: Option<String>) {
+        if self.voice_live.is_none() {
+            self.voice_live = Some(VoiceSnapshot {
+                live: self.live.clone(),
+                source: self.source,
+            });
+        }
+        self.live = effort;
+        self.source = EffortSource::Voice;
+    }
+
+    /// End the voice override unless a user or fallback transition replaced it.
+    pub fn end_voice(&mut self) {
+        let Some(saved) = self.voice_live.take() else {
+            return;
+        };
+        if self.source == EffortSource::Voice {
+            self.live = saved.live;
+            self.source = saved.source;
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
@@ -510,5 +644,65 @@ mod tests {
         assert_eq!(scoped_pin(Some("gpt-4.1"), Some(300_000), "gpt-4o"), None);
         assert_eq!(scoped_pin(None, Some(300_000), "gpt-4.1"), None);
         assert_eq!(scoped_pin(Some("gpt-4.1"), None, "gpt-4.1"), None);
+    }
+
+    #[test]
+    fn primary_reasoning_round_trips_including_an_absent_effort() {
+        for (started, latest) in [
+            (Some("medium"), Some("medium")),
+            (None, None),
+            (Some("medium"), Some("high")),
+        ] {
+            let mut runtime = ReasoningRuntime::new(started.map(str::to_owned));
+            runtime.set_user_effort(latest.map(str::to_owned));
+            runtime.begin_fallback(Some("none".to_owned()));
+            assert_eq!(runtime.current(), Some("none"));
+            runtime.restore_primary();
+            assert_eq!(runtime.current(), latest);
+        }
+    }
+
+    #[test]
+    fn a_user_choice_during_fallback_survives_restore_even_when_equal_to_the_override() {
+        for picked in [Some("high"), Some("none")] {
+            let mut runtime = ReasoningRuntime::new(Some("medium".to_owned()));
+            runtime.begin_fallback(Some("none".to_owned()));
+            runtime.set_user_effort(picked.map(str::to_owned));
+            runtime.begin_fallback(Some("minimal".to_owned()));
+            runtime.restore_primary();
+            assert_eq!(runtime.current(), picked);
+        }
+    }
+
+    #[test]
+    fn a_voice_override_is_not_saved_as_the_session_effort() {
+        for session in [Some("medium"), Some("none"), None] {
+            let mut runtime = ReasoningRuntime::new(session.map(str::to_owned));
+            runtime.begin_voice(Some("low".to_owned()));
+            runtime.begin_fallback(Some("none".to_owned()));
+            runtime.end_voice();
+            assert_eq!(runtime.current(), Some("none"));
+            runtime.restore_primary();
+            assert_eq!(runtime.current(), session);
+        }
+    }
+
+    #[test]
+    fn ending_voice_restores_only_an_unreplaced_voice_override() {
+        let mut runtime = ReasoningRuntime::new(Some("medium".to_owned()));
+        runtime.begin_fallback(Some("none".to_owned()));
+        runtime.begin_voice(Some("low".to_owned()));
+        runtime.restore_primary();
+        assert_eq!(runtime.current(), Some("low"));
+        runtime.end_voice();
+        assert_eq!(runtime.current(), Some("medium"));
+
+        runtime.begin_fallback(Some("minimal".to_owned()));
+        runtime.begin_voice(Some("low".to_owned()));
+        runtime.set_user_effort(Some("none".to_owned()));
+        runtime.end_voice();
+        assert_eq!(runtime.current(), Some("none"));
+        runtime.restore_primary();
+        assert_eq!(runtime.current(), Some("none"));
     }
 }

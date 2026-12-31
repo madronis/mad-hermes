@@ -1,4 +1,4 @@
-//! Detect xAI models retired on May 15, 2026 and migrate `config.yaml` references.
+//! Detect retired xAI models and migrate `config.yaml` references.
 //!
 //! The scan walks the raw YAML document (this port's loader keeps slot values
 //! literal), and the rewrite round-trips that document so every unmodeled key
@@ -6,6 +6,7 @@
 //! as a new owner-only file beside the config and renamed over it, and a
 //! symlinked config is refused rather than written through.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value as YamlValue;
@@ -17,8 +18,26 @@ use crate::{HermesError, HermesResult};
 /// Address of the xAI migration guide for the retired models.
 pub const MIGRATION_GUIDE_URL: &str = "https://docs.x.ai/developers/migration/may-15-retirement";
 
+/// Address of the xAI migration guide for the November 2 image-quality
+/// retirement.
+const IMAGE_GUIDE_URL: &str = "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2";
+
 /// Date the retired xAI models stopped serving.
 pub const RETIREMENT_DATE: &str = "May 15, 2026";
+
+/// Date the xAI web search build model stopped serving.
+const WEB_SEARCH_RETIREMENT_DATE: &str = "November 19, 2026";
+
+/// Address of the xAI release notes that retire the web search build model.
+const WEB_SEARCH_GUIDE_URL: &str = "https://docs.x.ai/developers/release-notes";
+
+/// The xAI web search model the web search slot migrates to.
+const WEB_SEARCH_REPLACEMENT: &str = "grok-4.7";
+
+/// The retired xAI web search build model: the only id the web search slot
+/// scan reports, because other providers may still serve it and `auxiliary`
+/// can point at one.
+const RETIRED_WEB_SEARCH_MODEL: &str = "grok-build-0.1";
 
 /// Backups kept per migration reason, newest first.
 const KEEP_BACKUPS: usize = 5;
@@ -97,6 +116,41 @@ const RETIRED_MODELS: &[(&str, RetiredModel)] = &[
     ),
 ];
 
+/// A retired image-generation pick with its own retirement date and guide.
+///
+/// The keys image generation actually reads (`image_gen.model` and
+/// `image_gen.xai.model`; the legacy `plugins.image_gen.xai.model` is read by
+/// nothing). Quality retired in turn on November 2, 2026, and xAI now serves
+/// both retired ids as 2.0.
+struct RetiredImagePick {
+    /// Bare replacement model identifier.
+    replacement: &'static str,
+    /// Date this pick stopped serving.
+    retires_on: &'static str,
+    /// Address of the migration guide for this retirement.
+    guide_url: &'static str,
+}
+
+/// Retired image-generation picks mapped to their replacements.
+const RETIRED_IMAGE_PICKS: &[(&str, RetiredImagePick)] = &[
+    (
+        "grok-imagine-image-pro",
+        RetiredImagePick {
+            replacement: "grok-imagine-image-2.0",
+            retires_on: RETIREMENT_DATE,
+            guide_url: IMAGE_GUIDE_URL,
+        },
+    ),
+    (
+        "grok-imagine-image-quality",
+        RetiredImagePick {
+            replacement: "grok-imagine-image-2.0",
+            retires_on: "November 2, 2026",
+            guide_url: IMAGE_GUIDE_URL,
+        },
+    ),
+];
+
 /// A reference to a retired xAI model found in a Hermes config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetirementIssue {
@@ -109,6 +163,10 @@ pub struct RetirementIssue {
     pub replacement: String,
     /// Reasoning effort that emulates a non-reasoning variant, when needed.
     pub reasoning_effort: Option<String>,
+    /// Date the retired model stopped serving.
+    pub retires_on: String,
+    /// Address of the migration guide for this retirement.
+    pub guide_url: String,
 }
 
 /// Outcome of an [`apply_migration`] call.
@@ -502,6 +560,37 @@ fn check_slot(path: &str, model: Option<&str>, issues: &mut Vec<RetirementIssue>
         current_model: model.to_owned(),
         replacement: retired.replacement.to_owned(),
         reasoning_effort: retired.reasoning_effort.map(str::to_owned),
+        retires_on: RETIREMENT_DATE.to_owned(),
+        guide_url: MIGRATION_GUIDE_URL.to_owned(),
+    });
+}
+
+/// Record one image-generation slot's retired pick, when it is one.
+///
+/// The image picks carry their own retirement date and guide: the May 15
+/// table keeps pointing `grok-imagine-image-pro` at the now-retired quality
+/// slug, while the keys image generation reads migrate straight to 2.0.
+fn check_image_pick(path: &str, model: Option<&str>, issues: &mut Vec<RetirementIssue>) {
+    let Some(model) = model else {
+        return;
+    };
+    if !looks_like_xai(model) {
+        return;
+    }
+    let normalized = normalize_model_id(model);
+    let Some((_, pick)) = RETIRED_IMAGE_PICKS
+        .iter()
+        .find(|(id, _)| *id == normalized.as_str())
+    else {
+        return;
+    };
+    issues.push(RetirementIssue {
+        config_path: path.to_owned(),
+        current_model: model.to_owned(),
+        replacement: pick.replacement.to_owned(),
+        reasoning_effort: None,
+        retires_on: pick.retires_on.to_owned(),
+        guide_url: pick.guide_url.to_owned(),
     });
 }
 
@@ -697,17 +786,73 @@ fn scan_fixed_slots(doc: &YamlValue, issues: &mut Vec<RetirementIssue>) {
     }
 }
 
+/// Scan the web search slot (`web.xai.model`).
+///
+/// Only the retired build model is reported here: other providers may still
+/// serve it, and `auxiliary` can point at one, so no route judgment applies.
+fn scan_web_search_pick(doc: &YamlValue, issues: &mut Vec<RetirementIssue>) {
+    let Some(section) = mapping_at(doc, &["web", "xai"]) else {
+        return;
+    };
+    let Some(model) = section.get("model").and_then(YamlValue::as_str) else {
+        return;
+    };
+    if normalize_model_id(model) != RETIRED_WEB_SEARCH_MODEL {
+        return;
+    }
+    issues.push(RetirementIssue {
+        config_path: "web.xai.model".to_owned(),
+        current_model: model.to_owned(),
+        replacement: WEB_SEARCH_REPLACEMENT.to_owned(),
+        reasoning_effort: None,
+        retires_on: WEB_SEARCH_RETIREMENT_DATE.to_owned(),
+        guide_url: WEB_SEARCH_GUIDE_URL.to_owned(),
+    });
+}
+
+/// Scan the image-generation slots image generation actually reads: the
+/// plugin's own `image_gen.xai.model` always, and `image_gen.model` (what
+/// `hermes tools` writes) when the section's provider is xAI, matched
+/// trimmed and case-insensitively.
+fn scan_image_gen_picks(doc: &YamlValue, issues: &mut Vec<RetirementIssue>) {
+    let Some(image_gen) = doc.get("image_gen").and_then(YamlValue::as_mapping) else {
+        return;
+    };
+    check_image_pick(
+        "image_gen.xai.model",
+        image_gen
+            .get("xai")
+            .and_then(|xai| xai.get("model"))
+            .and_then(YamlValue::as_str),
+        issues,
+    );
+    let provider_is_xai = image_gen
+        .get("provider")
+        .and_then(YamlValue::as_str)
+        .is_some_and(|provider| provider.trim().eq_ignore_ascii_case("xai"));
+    if provider_is_xai {
+        check_image_pick(
+            "image_gen.model",
+            image_gen.get("model").and_then(YamlValue::as_str),
+            issues,
+        );
+    }
+}
+
 /// Walk all model slots in a raw config document and return retirement issues.
 ///
 /// Slots scanned: the main model (a bare root `model: <id>` string, else both
 /// `default`/`model` aliases inside the `model:` mapping - the aliases the
-/// loader treats as spellings of one id), `auxiliary.<any>.model`
-/// (introspective, covering future aux slots), `delegation.model`,
-/// `tts.xai.model`, `plugins.image_gen.xai.model`, the bare
-/// `fallback_model`, and every `fallbacks`/`fallback_providers` entry model
-/// at the top level and under `delegation:`. Slot routes honor their own
-/// `provider` (with `auto` meaning unset, matching the loader) and
-/// `base_url` overrides, so a slot pointed at a relay host is left alone.
+/// loader treats as spellings of one id), `web.xai.model` (the retired web
+/// search build model only), `auxiliary.<any>.model` (introspective, covering
+/// future aux slots), `delegation.model`, `tts.xai.model`,
+/// `plugins.image_gen.xai.model`, the bare `fallback_model`, and every
+/// `fallbacks`/`fallback_providers` entry model at the top level and under
+/// `delegation:`, plus the image-generation picks `image_gen.xai.model` and
+/// `image_gen.model` (the latter only when `image_gen.provider` is xAI).
+/// Slot routes honor their own `provider` (with `auto` meaning unset,
+/// matching the loader) and `base_url` overrides, so a slot pointed at a
+/// relay host is left alone.
 #[must_use]
 pub fn find_retired_xai_refs(doc: &YamlValue) -> Vec<RetirementIssue> {
     let mut issues = Vec::new();
@@ -715,10 +860,12 @@ pub fn find_retired_xai_refs(doc: &YamlValue) -> Vec<RetirementIssue> {
         return issues;
     };
     scan_main_model(root, doc, &mut issues);
+    scan_web_search_pick(doc, &mut issues);
     scan_auxiliary_routes(doc, &mut issues);
     scan_delegation(doc, &mut issues);
     scan_top_level_fallbacks(doc, &mut issues);
     scan_fixed_slots(doc, &mut issues);
+    scan_image_gen_picks(doc, &mut issues);
     issues
 }
 
@@ -780,7 +927,20 @@ pub fn format_issue(issue: &RetirementIssue) -> String {
     } else if let Some(effort) = issue.reasoning_effort.as_deref() {
         parts.push(format!("(set reasoning_effort: \"{effort}\")"));
     }
+    parts.push(format!("[xAI retirement: {}]", issue.retires_on));
     parts.join(" ")
+}
+
+/// Distinct migration-guide URLs among `issues`, sorted for stable output.
+#[must_use]
+pub fn guide_urls(issues: &[RetirementIssue]) -> Vec<String> {
+    let mut urls: BTreeSet<&str> = BTreeSet::new();
+    for issue in issues {
+        if !issue.guide_url.is_empty() {
+            urls.insert(issue.guide_url.as_str());
+        }
+    }
+    urls.into_iter().map(str::to_owned).collect()
 }
 
 /// `VAR` from a `${VAR}` / `${VAR:-x}` reference (the upstream loader
@@ -1305,6 +1465,130 @@ mod tests {
     }
 
     #[test]
+    fn scan_covers_the_image_gen_keys_the_picker_and_plugin_read() {
+        // `hermes tools` writes `image_gen.model`; the plugin also reads
+        // `image_gen.xai.model`; both migrate straight to 2.0 with their own
+        // retirement date and guide.
+        let picked = doc("image_gen:\n  provider: xai\n  model: grok-imagine-image-quality\n");
+        let issues = find_retired_xai_refs(&picked);
+        assert_eq!(paths(&issues), vec!["image_gen.model".to_owned()]);
+        assert_eq!(issues[0].replacement, "grok-imagine-image-2.0");
+        assert_eq!(issues[0].retires_on, "November 2, 2026");
+        assert_eq!(issues[0].guide_url, IMAGE_GUIDE_URL);
+
+        let nested =
+            doc("image_gen:\n  provider: xai\n  xai:\n    model: grok-imagine-image-pro\n");
+        let issues = find_retired_xai_refs(&nested);
+        assert_eq!(paths(&issues), vec!["image_gen.xai.model".to_owned()]);
+        assert_eq!(issues[0].replacement, "grok-imagine-image-2.0");
+        assert_eq!(issues[0].retires_on, RETIREMENT_DATE);
+
+        // Another provider's section is never scanned, and a provider value
+        // with surrounding whitespace still matches xAI.
+        assert_eq!(
+            find_retired_xai_refs(&doc(
+                "image_gen:\n  provider: fal\n  model: grok-imagine-image-quality\n"
+            ))
+            .len(),
+            0
+        );
+        let spaced = doc("image_gen:\n  provider: ' xai '\n  model: grok-imagine-image-quality\n");
+        assert_eq!(
+            paths(&find_retired_xai_refs(&spaced)),
+            vec!["image_gen.model".to_owned()]
+        );
+    }
+
+    #[test]
+    fn scan_reports_only_the_retired_web_search_build_model() {
+        // The web search slot reports the retired build model only: the
+        // replacement default and any other id stay quiet, and no other slot
+        // reports the build model (other providers may still serve it).
+        let retired = doc("web:\n  backend: xai\n  xai:\n    model: grok-build-0.1\n");
+        let issues = find_retired_xai_refs(&retired);
+        assert_eq!(paths(&issues), vec!["web.xai.model".to_owned()]);
+        assert_eq!(issues[0].replacement, "grok-4.7");
+        assert_eq!(issues[0].retires_on, "November 19, 2026");
+        assert_eq!(issues[0].guide_url, WEB_SEARCH_GUIDE_URL);
+
+        assert_eq!(
+            find_retired_xai_refs(&doc("web:\n  xai:\n    model: grok-4.7\n")).len(),
+            0
+        );
+        assert_eq!(
+            find_retired_xai_refs(&doc("web:\n  xai:\n    model: grok-4.3\n")).len(),
+            0
+        );
+        assert_eq!(
+            find_retired_xai_refs(&doc(
+                "auxiliary:\n  compression:\n    provider: opencode-zen\n    model: grok-build-0.1\n"
+            ))
+            .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn guide_urls_are_distinct_and_sorted() {
+        let issues = find_retired_xai_refs(&doc(
+            "provider: xai\nmodel: grok-3\nimage_gen:\n  provider: xai\n  model: grok-imagine-image-quality\nweb:\n  xai:\n    model: grok-build-0.1\n",
+        ));
+        assert_eq!(
+            guide_urls(&issues),
+            vec![
+                "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2".to_owned(),
+                "https://docs.x.ai/developers/migration/may-15-retirement".to_owned(),
+                "https://docs.x.ai/developers/release-notes".to_owned(),
+            ]
+        );
+        // An issue without a guide contributes nothing.
+        assert_eq!(guide_urls(&[]).len(), 0);
+    }
+
+    #[test]
+    fn apply_leaves_a_pick_the_file_does_not_hold_alone() {
+        // The scan reads the merged config: a retired pick from a managed
+        // layer must not overwrite the user's own value.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "image_gen:\n  provider: fal\n  model: fal-ai/x\n",
+        );
+        let issues = find_retired_xai_refs(&doc(
+            "image_gen:\n  provider: xai\n  model: grok-imagine-image-quality\n",
+        ));
+        assert_ne!(issues.len(), 0);
+        let result = apply_migration(&path, &issues, false).unwrap();
+        assert!(!result.config_changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "image_gen:\n  provider: fal\n  model: fal-ai/x\n"
+        );
+
+        // Same for the web search pick: the file holds its own model, so the
+        // scanned pick is left alone while the real one migrates.
+        let raw = "web:\n  xai:\n    model: grok-build-0.1  # mine\nauxiliary:\n  compression:\n    provider: opencode-zen\n    model: grok-build-0.1\n";
+        let path = write_config(dir.path(), raw);
+        let issues = find_retired_xai_refs(&doc(raw));
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| (issue.config_path.as_str(), issue.replacement.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("web.xai.model", "grok-4.7")]
+        );
+        assert!(
+            apply_migration(&path, &issues, false)
+                .unwrap()
+                .config_changed
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("model: grok-4.7"), "{saved}");
+        assert!(saved.contains("model: grok-build-0.1"), "{saved}");
+        assert_eq!(find_retired_xai_refs(&doc(&saved)).len(), 0);
+    }
+
+    #[test]
     fn user_defined_endpoints_under_the_provider_name_own_the_route() {
         // A providers: entry under the name as written wins at runtime: the
         // model is xAI's only when that endpoint is api.x.ai itself.
@@ -1445,6 +1729,8 @@ mod tests {
             current_model: current.to_owned(),
             replacement: "grok-4.3".to_owned(),
             reasoning_effort: None,
+            retires_on: RETIREMENT_DATE.to_owned(),
+            guide_url: MIGRATION_GUIDE_URL.to_owned(),
         };
         assert_eq!(
             written_model(&issue("model", "grok-3")),
@@ -1485,20 +1771,33 @@ mod tests {
             current_model: "grok-4-fast-non-reasoning".to_owned(),
             replacement: "grok-4.3".to_owned(),
             reasoning_effort: Some("none".to_owned()),
+            retires_on: RETIREMENT_DATE.to_owned(),
+            guide_url: MIGRATION_GUIDE_URL.to_owned(),
         };
         assert_eq!(
             format_issue(&issue),
-            "auxiliary.vision.model: 'grok-4-fast-non-reasoning' → use 'grok-4.3' (set reasoning_effort: \"none\")".to_owned()
+            "auxiliary.vision.model: 'grok-4-fast-non-reasoning' → use 'grok-4.3' (set reasoning_effort: \"none\") [xAI retirement: May 15, 2026]".to_owned()
         );
         issue.config_path = "model".to_owned();
         assert_eq!(
             format_issue(&issue),
-            "model: 'grok-4-fast-non-reasoning' → use 'grok-4.3' (grok-4.3 reasons by default; to keep reasoning off for it add agent.reasoning_overrides: {grok-4.3: none} (this also applies to any other use of grok-4.3))".to_owned()
+            "model: 'grok-4-fast-non-reasoning' → use 'grok-4.3' (grok-4.3 reasons by default; to keep reasoning off for it add agent.reasoning_overrides: {grok-4.3: none} (this also applies to any other use of grok-4.3)) [xAI retirement: May 15, 2026]".to_owned()
         );
         issue.reasoning_effort = None;
         assert_eq!(
             format_issue(&issue),
-            "model: 'grok-4-fast-non-reasoning' → use 'grok-4.3'".to_owned()
+            "model: 'grok-4-fast-non-reasoning' → use 'grok-4.3' [xAI retirement: May 15, 2026]"
+                .to_owned()
+        );
+        // The web search retirement carries its own date in the notice.
+        issue.config_path = "web.xai.model".to_owned();
+        issue.current_model = "grok-build-0.1".to_owned();
+        issue.replacement = "grok-4.7".to_owned();
+        issue.retires_on = "November 19, 2026".to_owned();
+        assert_eq!(
+            format_issue(&issue),
+            "web.xai.model: 'grok-build-0.1' → use 'grok-4.7' [xAI retirement: November 19, 2026]"
+                .to_owned()
         );
     }
 
@@ -1556,6 +1855,8 @@ mod tests {
             current_model: "grok-3".to_owned(),
             replacement: "grok-4.3".to_owned(),
             reasoning_effort: None,
+            retires_on: RETIREMENT_DATE.to_owned(),
+            guide_url: MIGRATION_GUIDE_URL.to_owned(),
         };
         apply_migration(&path, &[nested_issue], false).unwrap();
         let rewritten = std::fs::read_to_string(&path).unwrap();
@@ -1986,6 +2287,8 @@ mod tests {
             current_model: "grok-3".to_owned(),
             replacement: "grok-4.3".to_owned(),
             reasoning_effort: None,
+            retires_on: RETIREMENT_DATE.to_owned(),
+            guide_url: MIGRATION_GUIDE_URL.to_owned(),
         };
         #[cfg(unix)]
         {

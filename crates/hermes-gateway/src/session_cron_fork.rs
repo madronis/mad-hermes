@@ -1412,7 +1412,7 @@ mod tests {
     #[tokio::test]
     async fn client_open_event_fires_before_execution() {
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let job = sample_job("/");
+        let job = sample_job(std::env::temp_dir().to_str().unwrap());
         let forked_id = SessionId("forked-order".to_owned());
         let copy_metadata = build_fork_session_metadata(
             &job,
@@ -1518,7 +1518,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_while_new_chat_opens_runs_nothing() {
-        let job = sample_job("/");
+        let job = sample_job(std::env::temp_dir().to_str().unwrap());
         let fork_id = SessionId("forked-after-open-stop".to_owned());
         let copy_metadata = build_fork_session_metadata(
             &job,
@@ -1582,7 +1582,7 @@ mod tests {
         let runtime = test_runtime(Arc::new(RecordingAgent {
             ran: Arc::new(AtomicBool::new(false)),
         }));
-        let job = sample_job("/");
+        let job = sample_job(std::env::temp_dir().to_str().unwrap());
         seed_job_chat(&runtime.store, &job);
         let mut connection = crate::server::WsConnectionState::new(&runtime);
         let (outgoing, _incoming): (mpsc::Sender<WsMessage>, mpsc::Receiver<WsMessage>) =
@@ -2258,7 +2258,7 @@ mod tests {
         let runtime = test_runtime(Arc::new(RecordingAgent {
             ran: Arc::new(AtomicBool::new(false)),
         }));
-        let job = sample_job("/");
+        let job = sample_job(std::env::temp_dir().to_str().unwrap());
         let forked_id = SessionId("forked-closed-window".to_owned());
         let forked = build_fork_session_metadata(
             &job,
@@ -2296,7 +2296,7 @@ mod tests {
         let runtime = test_runtime(Arc::new(RecordingAgent {
             ran: Arc::new(AtomicBool::new(false)),
         }));
-        let job = sample_job("/");
+        let job = sample_job(std::env::temp_dir().to_str().unwrap());
         let forked_id = SessionId("forked-open-window".to_owned());
         let forked = build_fork_session_metadata(
             &job,

@@ -44,6 +44,8 @@ use hermes_core::{
     SessionMetadata, TokenUsage, start_user_prompt,
 };
 use hermes_cron::CronScheduler;
+#[cfg(feature = "media-stt")]
+use hermes_media::SttProvider as _;
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
 use hermes_security::expired_rules::{
     AllowlistFileStore, ApprovalAuthority, ApprovalPolicy, ApprovalPolicyRead, ExpiredRuleProposal,
@@ -659,6 +661,8 @@ struct BrokerEntry {
     audience_policy: ApprovalAudience,
     /// The change a guarded file write makes, for a client that draws diffs.
     file_diff: Option<ApprovalFileDiff>,
+    /// Optional redacted title supplied on the approval prompt.
+    title: Option<String>,
     binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
     /// Present only when the waiter asked for the outcome through
@@ -1517,6 +1521,7 @@ impl GatewayApprovalBroker {
                 audience: audience.into(),
                 audience_policy,
                 file_diff: None,
+                title: None,
                 binding: None,
                 sender,
                 outcome_sender: None,
@@ -2396,7 +2401,10 @@ impl GatewayApprovalBroker {
             .count()
     }
 
-    fn pending_summary(&self, mut allow_session: impl FnMut(&str) -> bool) -> Vec<Value> {
+    pub(crate) fn pending_summary(
+        &self,
+        mut allow_session: impl FnMut(&str) -> bool,
+    ) -> Vec<Value> {
         let inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2452,6 +2460,9 @@ impl GatewayApprovalBroker {
                     summary.insert("kind".to_owned(), json!("file_write"));
                     summary.insert("file_diff".to_owned(), json!(file_diff));
                 }
+                if let Some(title) = entry.title.as_ref() {
+                    summary.insert("title".to_owned(), json!(title));
+                }
                 summary.insert(
                     "restricted_approvers".to_owned(),
                     json!(restricted_approvers),
@@ -2491,6 +2502,32 @@ impl GatewayApprovalBroker {
             entry.allow_session,
             entry.audience.clone(),
         ))
+    }
+
+    /// The optional redacted title parked for `call_id` in `session_id`.
+    pub fn approval_title_for_call_in_session(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Option<String> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let direct = scoped_approval_key(session_id, call_id);
+        let key = if inner.pending.contains_key(&direct) {
+            direct
+        } else {
+            inner
+                .aliases
+                .get(&scoped_approval_key(session_id, call_id))?
+                .clone()
+        };
+        inner
+            .pending
+            .get(&key)
+            .filter(|entry| entry.session_id == session_id)
+            .and_then(|entry| entry.title.clone())
     }
 
     /// The change a guarded file write parked for `call_id` in `session_id`
@@ -2740,6 +2777,11 @@ impl GatewayApprovalBroker {
             .get("file_diff")
             .cloned()
             .and_then(|value| serde_json::from_value::<ApprovalFileDiff>(value).ok());
+        let title = request
+            .metadata
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(crate::reply_delivery::approval_prompt_title);
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         let (outcome_sender, outcome_receiver) = oneshot::channel();
@@ -2773,6 +2815,7 @@ impl GatewayApprovalBroker {
                     audience,
                     audience_policy,
                     file_diff,
+                    title,
                     binding: binding.clone(),
                     sender,
                     outcome_sender: Some(outcome_sender),
@@ -3062,6 +3105,34 @@ impl ServerRequestAuthority {
         ids
     }
 
+    /// Summarize the still-open server requests of one session.
+    ///
+    /// Each entry names its request id, method, and question ids, so a
+    /// reconnecting viewer's `session.events.since` answer can re-ask what is
+    /// still waiting instead of silently dropping it.
+    pub(crate) fn open_requests_for_session(&self, session_id: &str) -> Vec<Value> {
+        let inner = self.lock_inner();
+        let mut requests: Vec<Value> = inner
+            .open
+            .iter()
+            .filter(|(_, request)| request.session_id == session_id)
+            .map(|(id, request)| {
+                json!({
+                    "id": id,
+                    "method": request.method,
+                    "session_id": request.session_id,
+                    "question_ids": request.qids,
+                })
+            })
+            .collect();
+        requests.sort_by(|left, right| {
+            left.get("id")
+                .and_then(Value::as_str)
+                .cmp(&right.get("id").and_then(Value::as_str))
+        });
+        requests
+    }
+
     /// Park one request and return its id beside the state channel the
     /// waiter subscribes to.
     ///
@@ -3124,6 +3195,13 @@ impl ServerRequestAuthority {
             return false;
         };
         let error = frame.get("error");
+        if let Some(error) = error
+            && error.get("code").and_then(Value::as_i64) == Some(crate::plugin_rpc::ABANDONED_CODE)
+        {
+            // One window took the request and gave it up: it is unanswered and
+            // never passed on to another window.
+            return self.resolve_with_outcome(request_id, None, RequestOutcome::Declined);
+        }
         if let Some(error) = error
             && is_decline_error(error)
         {
@@ -4318,6 +4396,9 @@ pub(crate) struct RuntimeState {
     session_reasoning: Mutex<BTreeMap<String, String>>,
     /// Live server requests, including clarify deadlines restarted by `clarify.activity`.
     pub(crate) server_requests: Arc<ServerRequestAuthority>,
+    /// Bounded per-session ring of sequenced live events, shared by the live
+    /// WebSocket notifications and the `session.events.since` reads.
+    pub(crate) event_ring: Arc<crate::session_event_ring::SessionEventRing>,
     /// Admitted `/v1/runs` submissions and their busy-policy delivery.
     pub(crate) runs: Arc<crate::api_server::RunRegistry>,
     pub(crate) turn_permits: Arc<tokio::sync::Semaphore>,
@@ -4394,6 +4475,9 @@ pub(crate) struct WsConnectionState {
     controls: Arc<TurnControls>,
     trusted_hud_origin: bool,
     client_capabilities: BTreeSet<String>,
+    /// The session this connection last claimed: the one it fronts for
+    /// plugin RPC routing while it stays in the foreground.
+    fronted_session: Option<String>,
     pub(crate) prepared_mutations: crate::ws_rpc::PreparedMutations,
 }
 
@@ -4411,6 +4495,7 @@ impl WsConnectionState {
             controls: Arc::clone(&state.controls),
             trusted_hud_origin,
             client_capabilities: BTreeSet::new(),
+            fronted_session: None,
             prepared_mutations: crate::ws_rpc::PreparedMutations::default(),
         }
     }
@@ -4463,7 +4548,24 @@ impl WsConnectionState {
         }
         self.owned_sessions.insert(key.to_owned());
         owners.insert(key.to_owned(), self.conn_id);
+        // The claimed session is the one this connection fronts: a plugin RPC
+        // request that names another session still belongs to it while it
+        // stays in the foreground.
+        self.fronted_session = Some(key.to_owned());
         Ok(!already_owned)
+    }
+
+    /// The session an incoming plugin RPC request targets.
+    ///
+    /// The fronted agent session is the one this connection is showing; a
+    /// request naming another session still belongs to it while it is in the
+    /// foreground. Without a fronted session the requested session is kept
+    /// verbatim.
+    pub(crate) fn plugin_rpc_target(&self, requested_session: &str) -> String {
+        crate::plugin_rpc::target_session_for_plugin_rpc(
+            self.fronted_session.as_deref(),
+            requested_session,
+        )
     }
 
     fn release_claim(&mut self, session_id: &SessionId) {
@@ -6560,6 +6662,11 @@ struct SteeringBook {
     /// accepted instead of reported as unknown, while the same ticket number
     /// in another session stays unknown.
     withdrawn: BTreeSet<(String, u64)>,
+    /// Sessions whose running turn received a live mid-turn steering
+    /// delivery since its admission. The turn takes the mark when it settles
+    /// its silence verdict, so a producer notice a person steered into is
+    /// never suppressed as a silent background notification.
+    live_delivered: BTreeSet<String>,
     next_ticket: u64,
 }
 
@@ -6674,6 +6781,27 @@ impl SteeringBook {
         self.withdrawn
             .contains(&(session_id.as_str().to_owned(), ticket))
     }
+
+    /// Record that a live mid-turn handoff delivered steering into the
+    /// session's running turn.
+    ///
+    /// The set is bounded like the withdrawal memory: the smallest session id
+    /// is evicted once the cap is exceeded, which keeps memory finite while
+    /// the running turn's mark is retained.
+    fn mark_live_delivered(&mut self, session_id: &SessionId) {
+        self.live_delivered.insert(session_id.as_str().to_owned());
+        while self.live_delivered.len() > MAX_STEERING_SESSIONS {
+            let Some(smallest) = self.live_delivered.first().cloned() else {
+                break;
+            };
+            self.live_delivered.remove(&smallest);
+        }
+    }
+
+    /// Take and clear the session's live mid-turn delivery mark.
+    fn take_live_delivered(&mut self, session_id: &SessionId) -> bool {
+        self.live_delivered.remove(session_id.as_str())
+    }
 }
 
 /// One steering instruction drained into a turn, with its admission identity.
@@ -6691,6 +6819,27 @@ fn steering_submission_metadata(
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let send_ids: Vec<String> = steers.iter().map(|steer| steer.send_id.clone()).collect();
     hermes_core::submission_metadata(&send_ids)
+}
+
+/// The opening user row's persisted display metadata, read before the turn runs.
+///
+/// The last user row in the transcript is the row this turn's prompt answers:
+/// for a producer notice it is the card the producer submitted. Its persisted
+/// metadata carries the producer's own `work_succeeded` verdict. The metadata
+/// this turn's steering drain generates belongs to a different row and never
+/// substitutes for it, so a notification turn without a persisted producer
+/// verdict stays on unknown work.
+fn opening_row_display_metadata(
+    store: Option<&StateStore>,
+    session_id: &SessionId,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let store = store?;
+    let ends = store.load_message_ends(session_id, 0, 8).ok()?;
+    ends.messages
+        .iter()
+        .rev()
+        .find(|message| message.role == hermes_core::Role::User)
+        .and_then(|message| message.display_metadata.clone())
 }
 
 struct ActiveTurnSlot {
@@ -7917,8 +8066,21 @@ impl TurnControls {
             .lock()
             .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
         steering.ledger(session_id).deliver(ticket);
+        // The running turn received a person's words mid-turn: its reply is
+        // addressed to them and is never suppressed as a silent background
+        // notification. The turn takes the mark when it settles its verdict.
+        steering.mark_live_delivered(session_id);
         steering.prune();
         Ok(SteerHandoff::Delivered)
+    }
+
+    /// Take and clear whether a live mid-turn steering handoff delivered
+    /// text into the session's running turn since its admission.
+    pub(crate) fn take_live_steer_delivered(&self, session_id: &SessionId) -> bool {
+        let Ok(mut steering) = self.steering.lock() else {
+            return false;
+        };
+        steering.take_live_delivered(session_id)
     }
 
     /// Drain the steering instructions a turn starting now may take, marking
@@ -9122,6 +9284,26 @@ async fn run_controlled_turn_traced(
     }
 
     let turn_session_id = session_id.clone();
+    let turn_store = agent.persistent_session_store();
+    // The opening row's own persisted metadata rides the silence verdict: a
+    // producer-completed notice keeps its success only while this turn still
+    // owns its producer origin. The row is read before this turn appends its
+    // own, so the verdict names the producer outcome the opening row recorded,
+    // never the metadata this turn's steering drain generates.
+    let persisted_opening_metadata =
+        opening_row_display_metadata(turn_store.as_deref(), &session_id);
+    let reaction_home = agent.hermes_home();
+    let reaction_config = agent.hermes_config();
+    let reaction_note = if notification_turn {
+        crate::reaction_notes::ReactionNote::default()
+    } else {
+        crate::reaction_notes::pending_reaction_note(
+            turn_store.as_deref(),
+            &turn_session_id,
+            reaction_home,
+            reaction_config,
+        )
+    };
     let execution_context = approval_context.as_ref().map_or_else(
         hermes_agent::TurnExecutionContext::default,
         TurnApprovalContext::execution_context,
@@ -9153,6 +9335,20 @@ async fn run_controlled_turn_traced(
     } else {
         execution_context
     };
+    // The user's unseen emoji reactions ride this single user message's
+    // model-bound note, never an edit of the reacted row. They are marked seen
+    // only after the model answered the turn below.
+    let execution_context = if reaction_note.is_empty() {
+        execution_context
+    } else {
+        hermes_agent::TurnExecutionContext {
+            surface_note: crate::reaction_notes::merge_note(
+                execution_context.surface_note.as_deref(),
+                &reaction_note,
+            ),
+            ..execution_context
+        }
+    };
     // A muted (notification-only) turn's presentation is
     // [`mute_notification_presentation`]'s alone: it clears every
     // presentation field the turn would otherwise emit, keeping the durable
@@ -9165,7 +9361,6 @@ async fn run_controlled_turn_traced(
     } else {
         execution_context
     };
-    let turn_store = agent.persistent_session_store();
     let turn_start_message_count = turn_store
         .as_ref()
         .and_then(|store| store.message_count(&session_id).ok());
@@ -9264,7 +9459,78 @@ async fn run_controlled_turn_traced(
             served_model: None,
         });
     }
-    let output = output?;
+    let mut output = output?;
+    let answered = crate::reaction_notes::model_answered(0, 0, &output.content)
+        || output.usage.total() > 0
+        || output.served_model.is_some();
+    let _ = crate::reaction_notes::mark_reactions_seen(
+        turn_store.as_deref(),
+        &turn_session_id,
+        &reaction_note.entries,
+        answered,
+        reaction_config.map_or("chat_completions", |config| config.api_mode.as_str()),
+    );
+    // A notification-only turn's finished background result tagged with a
+    // bare silence marker stays out of the chat. A tagged note on unknown or
+    // unsuccessful work is shown, and a reply to a turn a person spoke into
+    // (this turn's own prompt, steering drained into it, or a live mid-turn
+    // steer delivered while it ran) is never suppressed.
+    let silence_kind = approval_context
+        .as_ref()
+        .and_then(|context| context.display_kind.clone());
+    let live_steer_delivered = controls.take_live_steer_delivered(&session_id);
+    let (person_spoke_into_turn, bound_turn_origin) =
+        turn_reply_addressing(notification_turn, !queued.is_empty(), live_steer_delivered);
+    let mut task_result = crate::reply_delivery::TaskResult {
+        completed: Some(true),
+        final_response: Some(output.content.clone()),
+        display_kind: silence_kind.clone(),
+        person_spoke_into_turn,
+        ..crate::reply_delivery::TaskResult::default()
+    };
+    let persisted_opening_value = persisted_opening_metadata
+        .as_ref()
+        .map(|metadata| serde_json::Value::Object(metadata.clone()));
+    crate::reply_delivery::with_work_verdict(
+        &mut task_result,
+        persisted_opening_value.as_ref(),
+        bound_turn_origin,
+    );
+    if notification_turn {
+        // A `/bg` background answer carries a `silent` flag: the chat does
+        // not paint a silent answer while the session's transcript keeps the
+        // text. The verdict stays the producer-success-gated one, so a
+        // tagged note on unknown or unsuccessful work is still shown.
+        let background = crate::reply_delivery::background_answer(&task_result);
+        let suppressed = crate::reply_delivery::local_silence_verdict(
+            &task_result,
+            silence_kind.as_deref(),
+            None,
+            None,
+        ) || (background.silent
+            && task_result.work_succeeded == Some(true)
+            && task_result.silenced.is_none());
+        if suppressed {
+            output.content.clear();
+        }
+    }
+
+    // Persist the route this turn resolved beside the session row, so an
+    // idle chat reads back its real saved context window (`/model` status
+    // and the context breakdown) without re-resolving a login.
+    if let Some(store) = turn_store.as_ref() {
+        let raw_config = agent
+            .hermes_home()
+            .and_then(|home| crate::model_route::raw_config_json(Some(home)));
+        let metadata = turn_route_metadata(
+            agent.hermes_config(),
+            raw_config.as_ref(),
+            &agent.current_model(),
+        );
+        if let Err(error) = store.set_session_metadata_value(&turn_session_id, &metadata) {
+            tracing::warn!(error = %sanitize_hermes_error_message(&error), "session route metadata could not be recorded");
+        }
+    }
 
     if !agent.streams_events() {
         if streams_reply_text(events.is_some(), false) {
@@ -9292,6 +9558,115 @@ async fn run_controlled_turn_traced(
         .await;
     }
     Ok(output)
+}
+
+fn turn_reply_addressing(
+    notification_turn: bool,
+    queued_steering: bool,
+    live_steer_delivered: bool,
+) -> (bool, bool) {
+    let person_spoke_into_turn = !notification_turn || queued_steering || live_steer_delivered;
+    let bound_turn_origin = notification_turn && !person_spoke_into_turn;
+    (person_spoke_into_turn, bound_turn_origin)
+}
+
+/// The route metadata one finished turn persists beside its session row.
+///
+/// `_context_route` carries the model, provider, endpoint, and the configured
+/// context length the turn ran with, so an idle chat reads back its real
+/// saved window. `gateway_runtime` names the gateway runtime's own provider
+/// and endpoint beside the turn, so a managed local server's saved window and
+/// a Codex account's route restore accurately after a restart. A turn without
+/// a usable store records nothing.
+fn turn_route_metadata(
+    config: Option<&HermesConfig>,
+    raw_config: Option<&serde_json::Value>,
+    model: &str,
+) -> serde_json::Value {
+    let provider = config.map_or_else(String::new, |config| config.provider.trim().to_owned());
+    let base_url = config
+        .and_then(|config| config.base_url.clone())
+        .map_or_default(|url| url.trim().trim_end_matches('/').to_owned());
+    let context_length = raw_config.and_then(|raw| {
+        crate::model_route::configured_context_length(raw, model, &provider, &base_url)
+    });
+    let mut ran = serde_json::Map::new();
+    ran.insert("model".to_owned(), json!(model));
+    ran.insert("provider".to_owned(), json!(provider));
+    ran.insert("base_url".to_owned(), json!(base_url));
+    if let Some(context_length) = context_length {
+        ran.insert("context_length".to_owned(), json!(context_length));
+    }
+    let mut runtime = serde_json::Map::new();
+    runtime.insert("model".to_owned(), json!(model));
+    runtime.insert("provider".to_owned(), json!(provider));
+    runtime.insert("base_url".to_owned(), json!(base_url));
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        crate::model_route::CONTEXT_ROUTE_MODEL_CONFIG_KEY.to_owned(),
+        serde_json::Value::Object(ran),
+    );
+    metadata.insert(
+        crate::model_route::GATEWAY_RUNTIME_MODEL_CONFIG_KEY.to_owned(),
+        serde_json::Value::Object(runtime),
+    );
+    metadata.insert("requested_provider".to_owned(), json!(provider));
+    serde_json::Value::Object(metadata)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod turn_route_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_turn_persists_the_full_stored_route() {
+        let config = HermesConfig {
+            provider: "test".to_owned(),
+            base_url: Some("https://api.test.example/v1".to_owned()),
+            ..HermesConfig::default()
+        };
+        let raw = serde_json::json!({
+            "model": {"default": "test-model", "provider": "test"},
+            "providers": {
+                "test": {"base_url": "https://api.test.example/v1", "context_length": 128_000}
+            }
+        });
+        let metadata = turn_route_metadata(Some(&config), Some(&raw), "test-model");
+        let ran = metadata
+            .get(crate::model_route::CONTEXT_ROUTE_MODEL_CONFIG_KEY)
+            .and_then(serde_json::Value::as_object)
+            .expect("_context_route object");
+        assert_eq!(ran.get("model"), Some(&json!("test-model")));
+        assert_eq!(ran.get("provider"), Some(&json!("test")));
+        assert_eq!(
+            ran.get("base_url"),
+            Some(&json!("https://api.test.example/v1"))
+        );
+        assert_eq!(ran.get("context_length"), Some(&json!(128_000)));
+        // The gateway runtime route rides beside the pick, so a managed local
+        // server's or a Codex account's saved window restores after a restart.
+        let runtime = metadata
+            .get(crate::model_route::GATEWAY_RUNTIME_MODEL_CONFIG_KEY)
+            .and_then(serde_json::Value::as_object)
+            .expect("gateway_runtime object");
+        assert_eq!(runtime.get("model"), Some(&json!("test-model")));
+        assert_eq!(runtime.get("provider"), Some(&json!("test")));
+        assert_eq!(
+            runtime.get("base_url"),
+            Some(&json!("https://api.test.example/v1"))
+        );
+        // The merged route restores the saved window through the same lookup
+        // the idle context read uses: the persisted record names the model,
+        // endpoint, and window the turn actually resolved.
+        let window = crate::model_route::saved_context_window(
+            Some(&metadata),
+            "test-model",
+            "https://api.test.example/v1",
+            "test",
+        );
+        assert_eq!(window, 128_000);
+    }
 }
 
 pub(crate) fn stable_chunks(text: &str) -> Vec<String> {
@@ -9791,6 +10166,7 @@ fn runtime_from_gateway_with_platforms(
         session_yolo: Mutex::new(BTreeMap::new()),
         session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
+        event_ring: crate::session_event_ring::shared(),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
@@ -12705,6 +13081,38 @@ fn spawn_ws_compress_task(
     None
 }
 
+/// Route a `plugin.`-prefixed RPC frame to the connection's fronted session.
+///
+/// The fronted-session selector applies only when the frame names a session
+/// and the fronted session differs; every other frame is returned untouched.
+fn maybe_route_plugin_rpc_frame<'a>(
+    value: &'a Value,
+    connection: &WsConnectionState,
+) -> std::borrow::Cow<'a, Value> {
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
+        return std::borrow::Cow::Borrowed(value);
+    };
+    if !method.starts_with("plugin.") {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let Some(requested) = value
+        .get("params")
+        .and_then(|params| params.get("session_id"))
+        .and_then(Value::as_str)
+    else {
+        return std::borrow::Cow::Borrowed(value);
+    };
+    let target = connection.plugin_rpc_target(requested);
+    if target == requested {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut rewritten = value.clone();
+    if let Some(params) = rewritten.get_mut("params").and_then(Value::as_object_mut) {
+        params.insert("session_id".to_owned(), Value::String(target));
+    }
+    std::borrow::Cow::Owned(rewritten)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_authenticated_frame(
     value: &Value,
@@ -12721,6 +13129,11 @@ async fn dispatch_ws_authenticated_frame(
     if state.server_requests.resolve(value) {
         return true;
     }
+    // An incoming plugin RPC request names the session it targets; while this
+    // connection fronts a session, the request belongs to it. The rewritten
+    // frame is dispatched in place of the original.
+    let routed = maybe_route_plugin_rpc_frame(value, connection);
+    let value: &Value = routed.as_ref();
     // Live dispatch executes turns immediately rather than queueing them for a
     // successor owner, so `prompt.submit` is refused during a drain even
     // though upstream's restart-wait allowlist keeps it open.
@@ -12876,7 +13289,9 @@ async fn serve_websocket(
     let (writer_closed_tx, mut writer_closed_rx) = oneshot::channel::<()>();
     let mut writer_shutdown = state.shutdown.clone();
     let writer_send_timeout = state.stream_send_timeout;
+    let writer_event_ring = Arc::clone(&state.event_ring);
     let mut writer_task = tokio::spawn(async move {
+        let mut catch_up = crate::live_catch_up::LiveCatchUpClient::new(true);
         loop {
             if shutdown_requested(writer_shutdown.as_ref()) {
                 break;
@@ -12888,12 +13303,19 @@ async fn serve_websocket(
             let Some(message) = next else {
                 break;
             };
-            let sent = tokio::select! {
-                () = wait_for_optional_shutdown(&mut writer_shutdown), if writer_shutdown.is_some() => false,
-                result = tokio::time::timeout(writer_send_timeout, writer.send(message)) => {
-                    matches!(result, Ok(Ok(())))
+            let messages = live_catch_up_frames(&mut catch_up, writer_event_ring.as_ref(), message);
+            let mut sent = true;
+            for message in messages {
+                sent = tokio::select! {
+                    () = wait_for_optional_shutdown(&mut writer_shutdown), if writer_shutdown.is_some() => false,
+                    result = tokio::time::timeout(writer_send_timeout, writer.send(message)) => {
+                        matches!(result, Ok(Ok(())))
+                    }
+                };
+                if !sent {
+                    break;
                 }
-            };
+            }
             if !sent {
                 break;
             }
@@ -15386,6 +15808,9 @@ fn ws_turn_start_payload(
         ..PeerUserPrompt::default()
     });
     let mut payload = fields.to_json_object();
+    if crate::phone_voice::user_prompt_deferred(prompt) {
+        payload.insert("user_prompt_deferred".to_owned(), Value::Bool(true));
+    }
     payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
     payload.insert("turn_started_at".to_owned(), json!(turn_started_at));
     redact_with_secret_scopes(
@@ -15426,6 +15851,147 @@ struct DispatchGuard {
     /// here).
     _starting: StartingDispatchGuard,
     _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Confine inbound `@` file expansion to the agent's workspace root.
+///
+/// A session snapshot's `cwd` is client-reported, so expansion only proceeds
+/// when the candidate root canonicalizes inside the agent's canonical
+/// workspace root and is never the filesystem root. A candidate that cannot
+/// be canonicalized fails closed, so a foreign or hostile cwd can never
+/// widen what `@` reads.
+fn confined_expansion_root(
+    candidate: &std::path::Path,
+    agent: &dyn GatewayAgent,
+) -> Option<PathBuf> {
+    let agent_root = agent.workspace_root()?;
+    let canonical_agent_root = agent_root.canonicalize().ok()?;
+    canonical_agent_root.parent()?;
+    let canonical_candidate = candidate.canonicalize().ok()?;
+    canonical_candidate.parent()?;
+    canonical_candidate
+        .starts_with(&canonical_agent_root)
+        .then_some(canonical_candidate)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Replace an app voice note's fallback note with the recording's transcript.
+///
+/// `sent` is the raw submission the app wrote: its voice-note markers live
+/// there and gate the whole read. `message_text` is the expanded text this
+/// turn executes with, and the replacement runs on it AFTER that expansion,
+/// so a transcript that itself names a file (`@secret.txt`) is inserted
+/// verbatim and is never expanded as a local file reference. Only the owning
+/// app surface (a local session) may transcribe a non-viewer turn's upload,
+/// and only when speech-to-text is configured. A missing clip, an oversized
+/// recording, a failed attempt, or an empty transcript keeps the app's
+/// fallback note in place, so the turn never fails on transcription.
+// The `media-stt` build awaits the transcription provider inside the
+// cfg-gated block; without the feature the body never awaits, so the
+// `async` marker is unused there and the lint is silenced for that shape.
+#[cfg_attr(not(feature = "media-stt"), allow(clippy::unused_async))]
+async fn transcribe_app_voice_prompt(
+    state: &RuntimeState,
+    session_id: &SessionId,
+    sent: &str,
+    message_text: String,
+) -> String {
+    if !crate::phone_voice::is_app_voice_note(sent) {
+        return message_text;
+    }
+    let Some(metadata) = state.store.get_session_snapshot(session_id).ok().flatten() else {
+        return message_text;
+    };
+    if !crate::phone_voice::app_voice_transcription_allowed(&metadata.platform, false) {
+        return message_text;
+    }
+    #[cfg(feature = "media-stt")]
+    {
+        let Some(provider) = crate::phone_voice::app_voice_stt_provider(state.secrets()) else {
+            return message_text;
+        };
+        let raw_config = state
+            .agent
+            .hermes_home()
+            .and_then(|home| crate::model_route::raw_config_json(Some(home)));
+        let enabled = raw_config
+            .as_ref()
+            .is_none_or(|config| hermes_media::SttSettings::from_config_value(config).is_enabled());
+        let language = raw_config.as_ref().and_then(|config| {
+            hermes_media::SttSettings::from_config_value(config).pinned_language()
+        });
+        let home_root = state
+            .agent
+            .hermes_home()
+            .map_or_else(|| PathBuf::from("."), |home| home.root().to_path_buf());
+        let environment = crate::phone_voice::AppVoiceClipEnvironment {
+            profile_home: home_root.clone(),
+            workspace: home_root,
+            workspace_storage: false,
+        };
+        // Resolve each named recording's transcript up front so the bounded
+        // replacement itself stays synchronous and shared with the tests.
+        let mut transcripts: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for path in crate::phone_voice::app_voice_note_paths(sent) {
+            let Some(clip) = crate::phone_voice::app_voice_clip(&path, &environment) else {
+                continue;
+            };
+            let Ok(file) = std::fs::File::open(&clip) else {
+                continue;
+            };
+            // Bound the read before the size check: an oversized or growing
+            // recording never allocates unbounded memory here, and the check
+            // below still rejects anything past the transcript limit.
+            let mut bytes = Vec::new();
+            if std::io::Read::take(
+                file,
+                (hermes_media::MAX_AUDIO_BYTES as u64).saturating_add(1),
+            )
+            .read_to_end(&mut bytes)
+            .is_err()
+            {
+                continue;
+            }
+            if hermes_media::ensure_audio_size(bytes.len()).is_err() {
+                continue;
+            }
+            let format = hermes_media::sniff_audio_format(&bytes)
+                .or_else(|| hermes_media::AudioFormat::from_path(&clip))
+                .unwrap_or(hermes_media::AudioFormat::Ogg);
+            let mut request = hermes_media::SttRequest::new(bytes, format);
+            request.language.clone_from(&language);
+            request.filename = clip
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+            if request.validate().is_err() {
+                continue;
+            }
+            if let Ok(response) = provider.transcribe(&request).await
+                && !response.text.trim().is_empty()
+            {
+                transcripts.insert(clip.to_string_lossy().into_owned(), response.text);
+            }
+        }
+        if transcripts.is_empty() {
+            return message_text;
+        }
+        crate::phone_voice::transcribe_app_voice_notes_with_transcripts(
+            sent,
+            &message_text,
+            enabled,
+            &metadata.platform,
+            false,
+            &environment,
+            &transcripts,
+        )
+    }
+    #[cfg(not(feature = "media-stt"))]
+    {
+        let _ = state;
+        message_text
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -15619,6 +16185,40 @@ async fn spawn_ws_turn_inner(
     let committed_surface = submit_truncation
         .as_ref()
         .and_then(|parsed| parsed.committed_surface.clone());
+    // An app voice upload is transcribed on the host after inbound prompt
+    // preparation and before the agent turn runs. `sent` keeps the raw
+    // submission the app wrote, whose voice-note markers gate the read, while
+    // the prompt this turn executes with carries the replacement - so spoken
+    // words that look like references are never read as files, and a
+    // transcript that itself names a file stays verbatim text.
+    let sent = prompt.clone();
+    // Inbound `@` file expansion is confined to the agent's workspace root.
+    // A session snapshot's `cwd` is client-reported, so it is honored only
+    // when it canonicalizes inside that root and is never the filesystem
+    // root; any other value leaves the prompt unexpanded.
+    let workspace = state
+        .store
+        .get_session_snapshot(&session_id)
+        .ok()
+        .flatten()
+        .map(|metadata| {
+            if metadata.platform.eq_ignore_ascii_case("local") {
+                state.agent.workspace_root().map_or_else(
+                    || PathBuf::from(&metadata.cwd),
+                    std::path::Path::to_path_buf,
+                )
+            } else {
+                PathBuf::from(metadata.cwd)
+            }
+        })
+        .and_then(|root| confined_expansion_root(&root, state.agent.as_ref()));
+    let expanded_prompt = workspace.as_deref().map_or_else(
+        || prompt.clone(),
+        |workspace: &std::path::Path| {
+            crate::phone_voice::expand_workspace_file_references(&sent, workspace)
+        },
+    );
+    let prompt = transcribe_app_voice_prompt(state, &session_id, &sent, expanded_prompt).await;
     let approval_context = TurnApprovalContext {
         principal: format!("ws:{principal_id}"),
         turn_id: if immediate_control {
@@ -16702,12 +17302,20 @@ pub(crate) async fn send_upstream_ws_event(
     shutdown: &mut Option<watch::Receiver<bool>>,
     send_timeout: Duration,
 ) -> bool {
+    // The per-session live event is recorded before dispatch, so a client that
+    // misses the frame can replay it from the event ring with the exact
+    // sequence the live stream carried. The notification names that sequence
+    // and its replay epoch beside the payload.
+    let (seq, replay_epoch) =
+        crate::session_event_ring::shared().record(session_id.as_str(), event, payload.clone());
     let notification = json!({
         "jsonrpc": "2.0",
         "method": "event",
         "params": {
             "type": event,
             "session_id": session_id,
+            "seq": seq,
+            "replay_epoch": replay_epoch,
             "payload": payload
         }
     });
@@ -18370,6 +18978,266 @@ fn session_change_notification(change: &crate::change_notice::ProfileSessionsCha
             "deleted_ids": change.deleted_ids,
         }
     })
+}
+
+/// Render one complete per-session notification, including its original payload.
+fn session_notification(
+    session_id: &str,
+    event_type: &str,
+    seq: i64,
+    replay_epoch: &str,
+    payload: &Value,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": event_type,
+            "session_id": session_id,
+            "seq": seq,
+            "replay_epoch": replay_epoch,
+            "payload": payload,
+        }
+    })
+}
+
+/// Render a replay gap for one live session stream.
+fn session_replay_gap_notification(session_id: &str, replay_epoch: Option<&str>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": crate::live_catch_up::REPLAY_GAP_EVENT_TYPE,
+        "params": {
+            "session_id": session_id,
+            "replay_epoch": replay_epoch,
+            "full_refresh": true,
+        }
+    })
+}
+
+/// The replay-read code that names a hole no replay can fill.
+const REPLAY_UNFILLABLE_CODE: i64 = -32008;
+
+/// Answer one open-socket catch-up read from the per-session event ring.
+///
+/// Every answer event carries a complete original notification. An eviction
+/// generation mismatch, a dropped cursor, or an unknown session is unfillable.
+fn ring_replay_answer(
+    ring: &crate::session_event_ring::SessionEventRing,
+    request: &crate::live_catch_up::ReplayReadRequest,
+) -> crate::live_catch_up::SessionReplayAnswer {
+    let page = ring.events_since(&request.session_id, Some(request.last_seen));
+    if request
+        .replay_epoch
+        .as_deref()
+        .is_some_and(|observed| observed != page.replay_epoch)
+        || page.truncated
+        || page.latest_seq.is_none()
+    {
+        return crate::live_catch_up::SessionReplayAnswer::error(REPLAY_UNFILLABLE_CODE);
+    }
+    crate::live_catch_up::SessionReplayAnswer {
+        events: page
+            .events
+            .iter()
+            .map(|recorded| crate::live_catch_up::LiveEvent {
+                event_type: recorded.event_type.clone(),
+                session_id: request.session_id.clone(),
+                seq: Some(recorded.seq),
+                replay_epoch: Some(recorded.replay_epoch.clone()),
+                payload: session_notification(
+                    &request.session_id,
+                    &recorded.event_type,
+                    recorded.seq,
+                    &recorded.replay_epoch,
+                    &recorded.payload,
+                ),
+            })
+            .collect(),
+        latest_seq: page.latest_seq,
+        replay_epoch: Some(page.replay_epoch),
+        open_requests: Vec::new(),
+        error_code: None,
+        snapshot_required: false,
+    }
+}
+
+/// Run one connection's sequenced per-session frames through live catch-up.
+fn live_catch_up_frames(
+    catch_up: &mut crate::live_catch_up::LiveCatchUpClient,
+    ring: &crate::session_event_ring::SessionEventRing,
+    message: WsMessage,
+) -> Vec<WsMessage> {
+    let WsMessage::Text(text) = &message else {
+        return vec![message];
+    };
+    let Ok(notification) = serde_json::from_str::<Value>(text.as_str()) else {
+        return vec![message];
+    };
+    if notification.get("method").and_then(Value::as_str) != Some("event") {
+        return vec![message];
+    }
+    let Some(params) = notification.get("params") else {
+        return vec![message];
+    };
+    let (Some(session_id), Some(event_type), Some(seq), Some(replay_epoch)) = (
+        params.get("session_id").and_then(Value::as_str),
+        params.get("type").and_then(Value::as_str),
+        params.get("seq").and_then(Value::as_i64),
+        params.get("replay_epoch").and_then(Value::as_str),
+    ) else {
+        return vec![message];
+    };
+    // Own every field borrowed from `notification` before the payload move,
+    // so the completion check and the catch-up read survive the frame build.
+    let session_id = session_id.to_owned();
+    let event_type = event_type.to_owned();
+    let replay_epoch = replay_epoch.to_owned();
+    let complete = event_type == "message.complete";
+    let event = crate::live_catch_up::LiveEvent {
+        event_type,
+        session_id: session_id.clone(),
+        seq: Some(seq),
+        replay_epoch: Some(replay_epoch),
+        payload: notification,
+    };
+    let mut events = catch_up.handle_event(event);
+    if complete && !events.is_empty() {
+        let _ = catch_up.catch_up_session(&session_id);
+    }
+    while let Some(request) = catch_up.next_replay_request() {
+        let answer = ring_replay_answer(ring, &request);
+        let outcome = catch_up.apply_replay_answer(&request.session_id, answer);
+        events.extend(outcome.events);
+    }
+    events
+        .into_iter()
+        .map(|event| {
+            if event.event_type == crate::live_catch_up::REPLAY_GAP_EVENT_TYPE {
+                return ws_text(&session_replay_gap_notification(
+                    &event.session_id,
+                    event.replay_epoch.as_deref(),
+                ));
+            }
+            if event.payload.get("jsonrpc").is_some() {
+                ws_text(&event.payload)
+            } else {
+                ws_text(&session_notification(
+                    &event.session_id,
+                    &event.event_type,
+                    event.seq.unwrap_or_default(),
+                    event.replay_epoch.as_deref().unwrap_or_default(),
+                    &event.payload,
+                ))
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod event_ring_replay_tests {
+    use super::*;
+
+    fn request(session_id: &str, last_seen: i64) -> crate::live_catch_up::ReplayReadRequest {
+        crate::live_catch_up::ReplayReadRequest {
+            session_id: session_id.to_owned(),
+            last_seen,
+            replay_epoch: Some(format!("live-{session_id}-1")),
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn a_hole_the_ring_covers_is_filled_with_complete_notifications_in_order() {
+        let ring = crate::session_event_ring::SessionEventRing::new();
+        for index in 1..=4 {
+            ring.record("chat-1", "message.delta", json!({ "n": index }));
+        }
+        let answer = ring_replay_answer(&ring, &request("chat-1", 1));
+        assert_eq!(answer.error_code, None);
+        assert_eq!(answer.replay_epoch.as_deref(), Some("live-chat-1-1"));
+        assert_eq!(answer.latest_seq, Some(4));
+        assert_eq!(
+            answer
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![Some(2), Some(3), Some(4)]
+        );
+        assert_eq!(
+            answer.events[0].payload["params"]["payload"],
+            json!({"n": 2})
+        );
+        assert_eq!(answer.events[0].payload["method"], "event");
+
+        let answer = ring_replay_answer(&ring, &request("chat-1", 4));
+        assert_eq!(answer.error_code, None);
+        assert_eq!(answer.events.len(), 0);
+        assert_eq!(answer.latest_seq, Some(4));
+    }
+
+    #[test]
+    fn parked_live_frames_reemit_their_full_notification_payloads() {
+        let ring = crate::session_event_ring::SessionEventRing::new();
+        for index in 1..=3 {
+            ring.record("chat-1", "message.delta", json!({"n": index}));
+        }
+        let mut catch_up = crate::live_catch_up::LiveCatchUpClient::new(true);
+        let first = ws_text(&session_notification(
+            "chat-1",
+            "message.delta",
+            1,
+            "live-chat-1-1",
+            &json!({"n": 1}),
+        ));
+        assert_eq!(live_catch_up_frames(&mut catch_up, &ring, first).len(), 1);
+        let third = ws_text(&session_notification(
+            "chat-1",
+            "message.delta",
+            3,
+            "live-chat-1-1",
+            &json!({"n": 3}),
+        ));
+        let flushed = live_catch_up_frames(&mut catch_up, &ring, third);
+        let payloads: Vec<Value> = flushed
+            .iter()
+            .map(|frame| {
+                let WsMessage::Text(text) = frame else {
+                    panic!("expected text frame");
+                };
+                serde_json::from_str::<Value>(text.as_str()).unwrap()
+            })
+            .collect();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["params"]["seq"], 2);
+        assert_eq!(payloads[0]["params"]["payload"], json!({"n": 2}));
+        assert_eq!(payloads[1]["params"]["seq"], 3);
+        assert_eq!(payloads[1]["params"]["payload"], json!({"n": 3}));
+    }
+
+    #[test]
+    fn an_unfillable_hole_falls_back_to_the_replay_gap_code() {
+        let ring = crate::session_event_ring::SessionEventRing::new();
+        ring.record("chat-1", "message.delta", json!({}));
+        ring.record("chat-1", "message.delta", json!({}));
+        let answer = ring_replay_answer(&ring, &request("chat-2", 0));
+        assert_eq!(answer.error_code, Some(REPLAY_UNFILLABLE_CODE));
+
+        let overflow = crate::session_event_ring::SessionEventRing::new();
+        for index in
+            1..=(i64::try_from(crate::session_event_ring::MAX_SESSION_RING_EVENTS).unwrap() + 3)
+        {
+            overflow.record("chat-1", "message.delta", json!({ "n": index }));
+        }
+        let answer = ring_replay_answer(&overflow, &request("chat-1", 1));
+        assert_eq!(answer.error_code, Some(REPLAY_UNFILLABLE_CODE));
+
+        let mut stale = request("chat-1", 0);
+        stale.replay_epoch = Some("live-chat-1-0".to_owned());
+        let answer = ring_replay_answer(&ring, &stale);
+        assert_eq!(answer.error_code, Some(REPLAY_UNFILLABLE_CODE));
+    }
 }
 
 pub(crate) fn ws_rpc_result(id: Value, result: Value) -> Value {
@@ -22804,6 +23672,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         session_yolo: Mutex::new(BTreeMap::new()),
         session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
+        event_ring: crate::session_event_ring::shared(),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(
             options.max_concurrent_turns_global,
@@ -22910,6 +23779,7 @@ pub(crate) async fn serve_for_test(
         session_yolo: Mutex::new(BTreeMap::new()),
         session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
+        event_ring: crate::session_event_ring::shared(),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
@@ -23627,6 +24497,45 @@ mod expired_rule_tests {
         }
         writeln!(yaml, "  allow_patterns: []").unwrap();
         yaml
+    }
+
+    #[test]
+    fn a_fronted_session_routes_incoming_plugin_rpc_requests() {
+        let (runtime, _broker) = expired_runtime(None);
+        let mut owner = WsConnectionState::new(&runtime);
+        // Without a fronted session the requested session is kept verbatim.
+        assert_eq!(owner.plugin_rpc_target("session-b"), "session-b".to_owned());
+        // The claimed session becomes the fronted one: a request naming
+        // another session still belongs to it while it is in the foreground.
+        assert!(owner.claim(&SessionId("session-a".to_owned())).unwrap());
+        assert_eq!(owner.plugin_rpc_target("session-b"), "session-a".to_owned());
+        assert_eq!(owner.plugin_rpc_target("session-a"), "session-a".to_owned());
+
+        // The dispatch-time selector rewrites only plugin frames that name a
+        // different session.
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "plugin.pick",
+            "params": {"session_id": "session-b"}
+        });
+        let routed = maybe_route_plugin_rpc_frame(&frame, &owner);
+        assert_eq!(
+            routed
+                .get("params")
+                .and_then(|params| params.get("session_id")),
+            Some(&json!("session-a"))
+        );
+        let untouched = json!({
+            "jsonrpc": "2.0",
+            "id": "p2",
+            "method": "prompt.submit",
+            "params": {"session_id": "session-b"}
+        });
+        assert!(matches!(
+            maybe_route_plugin_rpc_frame(&untouched, &owner),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[tokio::test]
@@ -35720,6 +36629,59 @@ mod tests {
 
     const A2A_TEST_TOKEN: &str = "a2a-router-mount-test-token";
     const A2A_AGENT_NAME: &str = "Hermes A2A Mount Test";
+
+    #[test]
+    fn live_mid_turn_steer_never_silences_a_notification_turn() {
+        let controls = TurnControls::default();
+        let session = SessionId("live-steer-notification".to_owned());
+        let ticket = {
+            let mut steering = controls.steering.lock().unwrap();
+            steering
+                .admit_instruction(&session, "steer now", None, None)
+                .unwrap()
+                .0
+        };
+        let mut delivered = false;
+        assert!(matches!(
+            controls.deliver_live_steer(&session, ticket, || {
+                delivered = true;
+                Ok(())
+            }),
+            Ok(SteerHandoff::Delivered)
+        ));
+        assert!(delivered);
+        let live_steer_delivered = controls
+            .steering
+            .lock()
+            .unwrap()
+            .take_live_delivered(&session);
+        assert!(live_steer_delivered);
+        assert!(
+            !controls
+                .steering
+                .lock()
+                .unwrap()
+                .take_live_delivered(&session)
+        );
+        let (person_spoke_into_turn, bound_turn_origin) =
+            turn_reply_addressing(true, false, live_steer_delivered);
+        assert!(person_spoke_into_turn);
+        assert!(!bound_turn_origin);
+        let result = crate::reply_delivery::TaskResult {
+            completed: Some(true),
+            final_response: Some("[SILENT] background finished".to_owned()),
+            display_kind: Some("process_complete".to_owned()),
+            work_succeeded: Some(true),
+            person_spoke_into_turn,
+            ..crate::reply_delivery::TaskResult::default()
+        };
+        assert!(!crate::reply_delivery::local_silence_verdict(
+            &result,
+            Some("process_complete"),
+            None,
+            None,
+        ));
+    }
 
     #[derive(Default)]
     struct A2ATestBackend {

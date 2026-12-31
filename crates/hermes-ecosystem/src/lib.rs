@@ -83,7 +83,10 @@ pub use plugin_hooks::{
     PluginUnregisterReport, resolve_plugin_activation_order, resolve_plugin_load_order,
     validate_plugin_dependencies, validate_plugin_event_name,
 };
-pub use plugin_loadable_check::{LOADABLE_ENTRYPOINTS, PluginLoadableCheck, check_plugin_loadable};
+pub use plugin_loadable_check::{
+    DesktopEntrySyntax, LOADABLE_ENTRYPOINTS, LOADABLE_IMPORTS, PluginLoadableCheck,
+    check_desktop_entry_syntax, check_plugin_loadable, find_hermes_node,
+};
 pub use plugin_reload_approval_and_kanban::{
     AcceptanceClassification, AcceptanceInput, AcceptanceReceipt, ApprovalAnswer,
     ApprovalAvailability, ApprovalOutcome, ApprovalQuestion, CLI_CLIENT_KIND, CLI_CLIENT_NAME,

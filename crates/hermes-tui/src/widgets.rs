@@ -41,6 +41,12 @@ pub const MAX_SESSION_ROWS: usize = 8;
 /// Maximum reasoning lines rendered from one collapsed block when expanded.
 const MAX_REASONING_LINES: usize = 12;
 
+/// Maximum reasoning lines rendered from one `/reasoning full` block.
+///
+/// The expanded view is generous, but a hard cap keeps one huge reasoning
+/// block from driving an unbounded repaint and allocation on every frame.
+const MAX_FULL_REASONING_LINES: usize = 512;
+
 /// Localized replacement labels for translated panel and modal chrome.
 ///
 /// The frame compositor builds one set per rendered frame whenever the
@@ -146,6 +152,9 @@ pub(crate) enum TranscriptView {
         text: String,
         collapsed: bool,
         streaming: bool,
+        /// Whether an expanded block renders its full text instead of the
+        /// clamped line cap (`/reasoning full` vs `clamp`).
+        full: bool,
     },
     /// Tool execution card.
     Tool(ToolView),
@@ -250,6 +259,7 @@ impl UiView {
                                 text: clean_reasoning,
                                 collapsed: !*show_reasoning,
                                 streaming: false,
+                                full: state.reasoning_full,
                             });
                         }
                     }
@@ -298,11 +308,12 @@ impl UiView {
 
         let streaming_text = sanitize_terminal_multiline(&state.streaming_text);
         let reasoning_text = sanitize_terminal_multiline(&state.streaming_reasoning);
-        if !reasoning_text.trim().is_empty() {
+        if state.show_thinking && !reasoning_text.trim().is_empty() {
             transcript.push(TranscriptView::Reasoning {
                 text: reasoning_text.clone(),
                 collapsed: false,
                 streaming: true,
+                full: state.reasoning_full,
             });
         }
         if !streaming_text.trim().is_empty() {
@@ -500,6 +511,7 @@ impl UiView {
                 text: reasoning_text.clone(),
                 collapsed: false,
                 streaming: true,
+                full: false,
             });
         }
         if !streaming_text.trim().is_empty() {
@@ -893,6 +905,7 @@ pub(crate) fn transcript_lines(
                 text,
                 collapsed,
                 streaming,
+                full,
             } => {
                 let glyph = if *collapsed { "▸" } else { "▾" };
                 let suffix = if *streaming { " · live" } else { "" };
@@ -910,7 +923,7 @@ pub(crate) fn transcript_lines(
                     ),
                 ]));
                 if !*collapsed {
-                    push_reasoning_lines(&mut lines, text, palette);
+                    push_reasoning_lines(&mut lines, text, palette, *full);
                 }
                 push_blank(&mut lines);
             }
@@ -1786,6 +1799,7 @@ fn project_entry(entry: &debug::DebugValue) -> Vec<TranscriptView> {
             text,
             collapsed,
             streaming: false,
+            full: false,
         }];
     }
 
@@ -1848,6 +1862,7 @@ fn project_entry(entry: &debug::DebugValue) -> Vec<TranscriptView> {
                 text: reasoning,
                 collapsed,
                 streaming: false,
+                full: false,
             });
         }
         if let Some(items) = field(entry, &["tool_calls", "tools", "calls"]).and_then(list_items) {
@@ -2255,8 +2270,13 @@ fn push_text_lines(
     }
 }
 
-fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, text: &str, palette: &Palette) {
-    for part in text.lines().take(MAX_REASONING_LINES) {
+fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, text: &str, palette: &Palette, full: bool) {
+    let cap = if full {
+        MAX_FULL_REASONING_LINES
+    } else {
+        MAX_REASONING_LINES
+    };
+    for part in text.lines().take(cap) {
         lines.push(Line::from(vec![
             Span::styled("│ ", Style::default().fg(palette.border_subtle)),
             Span::styled(
@@ -2267,7 +2287,7 @@ fn push_reasoning_lines(lines: &mut Vec<Line<'static>>, text: &str, palette: &Pa
             ),
         ]));
     }
-    if text.lines().count() > MAX_REASONING_LINES {
+    if text.lines().count() > cap {
         lines.push(Line::styled(
             "│ … reasoning truncated",
             Style::default().fg(palette.text_muted),
@@ -3026,6 +3046,7 @@ mod tests {
     #[test]
     fn from_state_sanitizes_inline_and_multiline_fields() {
         let mut state = test_state();
+        state.show_thinking = true;
         let now = OffsetDateTime::UNIX_EPOCH;
         state.transcript.push(TranscriptEntry::User {
             content: "user\x1b]52;c;x\x07\u{9b}\r\u{202E}\nnext".to_owned(),
@@ -3186,6 +3207,44 @@ mod tests {
             selected: 0,
         };
         assert_eq!(UiView::from_state(&state).command_query, "palette");
+    }
+
+    #[test]
+    fn hidden_thinking_suppresses_live_streaming_reasoning() {
+        let mut state = test_state();
+        state.streaming_reasoning = "live private reasoning".to_owned();
+        state.streaming_text = "public reply".to_owned();
+        state.show_thinking = true;
+        assert!(UiView::from_state(&state).transcript.iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptView::Reasoning {
+                    streaming: true,
+                    ..
+                }
+            )
+        }));
+
+        state.show_thinking = false;
+        let view = UiView::from_state(&state);
+        assert!(!view.transcript.iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptView::Reasoning {
+                    streaming: true,
+                    ..
+                }
+            )
+        }));
+        assert!(view.transcript.iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptView::Assistant {
+                    streaming: true,
+                    ..
+                }
+            )
+        }));
     }
 
     #[test]

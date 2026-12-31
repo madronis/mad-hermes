@@ -1,13 +1,16 @@
 //! Voice-session state, transcript turns, push-to-talk/wake-word/continuous controls,
 //! and low-latency sentence chunking for streaming TTS playback.
 
+use std::path::Path;
+
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
 use time::OffsetDateTime;
 
-use crate::audio::WakeWordMatcher;
+use crate::audio::{AudioFormat, WakeWordMatcher};
 use crate::stt::SpeechPresence;
 use crate::tools::PlaybackHistory;
+use crate::tts::{TtsProvider, TtsRequest, TtsResponse, synthesize_paced_sentences};
 
 /// Maximum characters accepted in one voice turn.
 pub const MAX_VOICE_TURN_CHARS: usize = 64 * 1024;
@@ -85,6 +88,25 @@ pub const fn take_verdict(end: TakeEnd, speech: SpeechPresence) -> TakeVerdict {
         (TakeEnd::Silence, SpeechPresence::Silence) => TakeVerdict::NoSpeech,
         _ => TakeVerdict::Transcribe,
     }
+}
+
+/// Notice shown when a voice note transcribed to no words, naming the saved
+/// recording so the user can find the audio they expected words in.
+///
+/// Only the file name is used, never a directory: a notice is displayed, not
+/// a path to follow. A recording whose name is missing or malformed leaves a
+/// generic notice.
+#[must_use]
+pub fn empty_transcript_notice(recording: Option<&Path>) -> String {
+    let name = recording
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
+    name.map_or_else(
+        || "No speech was recognized in the recording.".to_owned(),
+        |name| format!("No speech was recognized. The recording was saved as {name}."),
+    )
 }
 
 /// One committed transcript turn.
@@ -332,6 +354,25 @@ impl VoiceModeController {
         self.accept_transcript(transcript)
     }
 
+    /// Commit a voice-note transcription and report the saved recording when
+    /// no words were recognized.
+    ///
+    /// A voice note is audio the user chose to send, so its recording is kept
+    /// even when the transcript is empty. The notice names the file so the
+    /// words they expected do not simply disappear.
+    pub fn accept_voice_note(
+        &mut self,
+        transcript: &str,
+        recording: Option<&Path>,
+    ) -> HermesResult<(Option<VoiceTurn>, Option<String>)> {
+        let turn = self.accept_transcript(transcript)?;
+        let notice = transcript
+            .trim()
+            .is_empty()
+            .then(|| empty_transcript_notice(recording));
+        Ok((turn, notice))
+    }
+
     /// Record an assistant response and split it into low-latency playback chunks.
     pub fn prepare_speech(&mut self, text: &str, max_chars: usize) -> HermesResult<Vec<String>> {
         let text = text.trim();
@@ -356,6 +397,41 @@ impl VoiceModeController {
             self.state.listening = false;
         }
         Ok(chunks)
+    }
+
+    /// Synthesize prepared sentence chunks for live playback.
+    ///
+    /// Each sentence is its own request, so Edge's natural pause at a sentence
+    /// join is not buried under the padding around every clip. Every response
+    /// passes through [`TtsResponse::with_sentence_pacing`], or through ffmpeg
+    /// for a compressed clip, before the playback pipeline queues it. Played
+    /// history supplies the first continuity hint; later chunks carry the
+    /// sentence synthesized just before them.
+    pub async fn synthesize_speech(
+        &self,
+        chunks: &[String],
+        provider: &dyn TtsProvider,
+        voice: Option<&str>,
+        model: Option<&str>,
+        format: AudioFormat,
+        ffmpeg: Option<&Path>,
+    ) -> HermesResult<Vec<TtsResponse>> {
+        let template = TtsRequest {
+            text: String::new(),
+            voice: voice.map(str::to_owned),
+            model: model.map(str::to_owned),
+            format,
+            speed: None,
+            instructions: None,
+        };
+        synthesize_paced_sentences(
+            chunks,
+            &template,
+            provider,
+            &self.playback_history.last_played().unwrap_or_default(),
+            ffmpeg,
+        )
+        .await
     }
 
     /// Commit a turn, discarding the oldest turns above the retention limit.
@@ -801,6 +877,88 @@ mod tests {
         assert_eq!(history.last_played(), Some("First spoken".to_owned()));
     }
 
+    struct PacingEdgeProvider {
+        clip: Vec<u8>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl PacingEdgeProvider {
+        fn response(&self) -> TtsResponse {
+            TtsResponse {
+                audio: self.clip.clone(),
+                format: AudioFormat::Wav,
+                content_type: None,
+                sample_rate: Some(24_000),
+                provider: "edge".to_owned(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TtsProvider for PacingEdgeProvider {
+        fn name(&self) -> &str {
+            "edge"
+        }
+
+        async fn synthesize(&self, _request: &TtsRequest) -> HermesResult<TtsResponse> {
+            Ok(self.response())
+        }
+
+        async fn synthesize_with_previous(
+            &self,
+            request: &TtsRequest,
+            previous_text: &str,
+        ) -> HermesResult<TtsResponse> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((request.text.clone(), previous_text.to_owned()));
+            Ok(self.response())
+        }
+    }
+
+    #[tokio::test]
+    async fn live_sentence_synthesis_paces_every_edge_clip() {
+        let rate = 24_000_usize;
+        let mut samples = vec![0_i16; rate / 5];
+        samples.extend(vec![3_000_i16; rate / 2]);
+        samples.extend(vec![0_i16; rate * 9 / 10]);
+        let padded = crate::audio::build_wav_pcm16(&samples, 24_000, 1).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = PacingEdgeProvider {
+            clip: padded.clone(),
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let controller = VoiceModeController::new(VoiceMode::PushToTalk);
+        controller.record_played_chunk("Before.");
+        let chunks = vec!["First sentence.".to_owned(), "Second sentence.".to_owned()];
+        let responses = controller
+            .synthesize_speech(
+                &chunks,
+                &provider,
+                Some("edge-voice"),
+                Some("edge-model"),
+                AudioFormat::Wav,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 2);
+        assert!(
+            responses
+                .iter()
+                .all(|response| response.audio.len() < padded.len())
+        );
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            [
+                ("First sentence.".to_owned(), "Before.".to_owned()),
+                ("Second sentence.".to_owned(), "First sentence.".to_owned())
+            ]
+        );
+    }
+
     #[test]
     fn voice_turn_constructors_redact_baseline_secrets() {
         let token = concat!("sk-", "testbaselinecredential123456");
@@ -901,6 +1059,36 @@ mod tests {
             assert_eq!(turn.role, VoiceRole::User, "{speech:?}");
             assert_eq!(turn.text, INVENTED, "{speech:?}");
         }
+    }
+
+    #[test]
+    fn an_empty_voice_note_names_the_recording_it_saved() {
+        let notice = empty_transcript_notice(Some(Path::new("recording_20261231_120000.wav")));
+        assert!(notice.contains("recording_20261231_120000.wav"), "{notice}");
+        assert!(!notice.contains('/'), "{notice}");
+        assert_eq!(
+            empty_transcript_notice(None),
+            "No speech was recognized in the recording."
+        );
+        assert_eq!(
+            empty_transcript_notice(Some(Path::new(""))),
+            "No speech was recognized in the recording."
+        );
+
+        let mut controller = VoiceModeController::new(VoiceMode::PushToTalk);
+        assert!(controller.press_push_to_talk());
+        let (turn, notice) = controller
+            .accept_voice_note("   ", Some(Path::new("recording_1.wav")))
+            .unwrap();
+        assert!(turn.is_none());
+        assert!(notice.unwrap().contains("recording_1.wav"));
+        assert_eq!(controller.turn_count(), 0);
+
+        let (turn, notice) = controller
+            .accept_voice_note("hello", Some(Path::new("recording_2.wav")))
+            .unwrap();
+        assert_eq!(turn.unwrap().text, "hello");
+        assert!(notice.is_none());
     }
 
     #[test]

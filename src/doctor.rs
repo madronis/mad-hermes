@@ -129,6 +129,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
     check_retired_micro_compact(&config_path, &mut checks);
     check_deprecated_in_place_compression(&config_path, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
+    check_retired_xai_models(&config_path, secrets, &mut checks);
     check_approval_boundary(&config, secrets, &mut checks);
     check_gateway_service_environment(&home, secrets, &mut checks);
     check_matrix_e2ee_backend(secrets, &mut checks);
@@ -445,6 +446,61 @@ fn check_matrix_e2ee_backend(secrets: &SecretScope, checks: &mut Vec<DoctorCheck
     }
 }
 
+/// Doctor check name for retired xAI model references in config.yaml.
+const XAI_RETIREMENT_CHECK: &str = "xAI model retirements";
+/// Doctor check name for the sorted migration guides of retired xAI picks.
+const XAI_RETIREMENT_GUIDES_CHECK: &str = "xAI migration guides";
+
+/// Surface retired xAI main, auxiliary, web-search, and image-generation picks.
+///
+/// Issue text carries model ids and config paths only, never secret values.
+fn check_retired_xai_models(
+    config_path: &Path,
+    secrets: &SecretScope,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let issues = match hermes_core::xai_retirement::find_retired_xai_refs_in_file(config_path) {
+        Ok(issues) => issues,
+        Err(error) => {
+            warn(
+                checks,
+                XAI_RETIREMENT_CHECK,
+                format!(
+                    "xAI retirement check skipped: {}",
+                    redact_display_text(&error.to_string(), secrets)
+                ),
+            );
+            return;
+        }
+    };
+    if issues.is_empty() {
+        return pass(
+            checks,
+            XAI_RETIREMENT_CHECK,
+            "No retired xAI models in config".to_owned(),
+        );
+    }
+    for issue in &issues {
+        warn(
+            checks,
+            XAI_RETIREMENT_CHECK,
+            redact_display_text(&hermes_core::xai_retirement::format_issue(issue), secrets),
+        );
+    }
+    let guides = hermes_core::xai_retirement::guide_urls(&issues);
+    if !guides.is_empty() {
+        warn(
+            checks,
+            XAI_RETIREMENT_GUIDES_CHECK,
+            format!(
+                "Update {} retired xAI model reference(s) in config.yaml - see {}",
+                issues.len(),
+                guides.join(", ")
+            ),
+        );
+    }
+}
+
 /// Doctor check name for platforms that left core for Hermes Labs plugins.
 const LEFT_CORE_LABS_CHECK: &str = "left-core labs platforms";
 
@@ -472,12 +528,13 @@ fn profile_env_lookup(home: &hermes_core::HermesHome) -> impl Fn(&str) -> Option
 /// Surface the Hermes Labs migration for platforms this profile still uses.
 ///
 /// Config v66 moved Raft, SimpleX Chat, and SMS (Twilio) out of upstream core
-/// into Hermes Labs catalog plugins. A profile that still uses one (config
-/// block, credential environment, toolset selection, or its own gateway
-/// record) keeps working unchanged, and doctor reports it truthfully: an
-/// informational pass for the platforms this Rust build still ships built-in,
-/// a warning for one that is no longer bundled, with evidence key names only.
-/// Detection is read-only and never rewrites the config.
+/// into Hermes Labs catalog plugins, and the v68 step records IRC the same
+/// way. A profile that still uses one (config block, credential environment,
+/// toolset selection, or its own gateway record) keeps working unchanged, and
+/// doctor reports it truthfully: an informational pass for the platforms this
+/// Rust build still ships built-in, a warning for one that is no longer
+/// bundled, with evidence key names only. Detection is read-only and never
+/// rewrites the config.
 fn check_left_core_labs_platforms(
     home: &hermes_core::HermesHome,
     env_value: impl Fn(&str) -> Option<String>,
@@ -2353,6 +2410,81 @@ mod tests {
     }
 
     #[test]
+    fn retired_xai_models_clean_config_passes_without_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "provider: xai\nmodel: grok-4.3\nweb:\n  xai:\n    model: grok-4.7\nimage_gen:\n  provider: xai\n  model: grok-imagine-image-2.0\n",
+        )
+        .unwrap();
+        let secrets = SecretScope::in_memory();
+        let mut checks = Vec::new();
+        check_retired_xai_models(&config_path, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].name, XAI_RETIREMENT_CHECK);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(checks[0].detail.contains("No retired xAI models"));
+    }
+
+    #[test]
+    fn retired_xai_models_report_mixed_picks_and_sorted_guides() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "provider: xai\nmodel: grok-3\nsecret_probe: sentinel-secret-value\nauxiliary:\n  vision:\n    model: grok-4-fast-non-reasoning\nweb:\n  xai:\n    model: grok-build-0.1\nimage_gen:\n  provider: xai\n  model: grok-imagine-image-quality\n",
+        )
+        .unwrap();
+        let secrets = SecretScope::in_memory();
+        let mut checks = Vec::new();
+        check_retired_xai_models(&config_path, &secrets, &mut checks);
+        assert_eq!(checks.len(), 5, "{checks:?}");
+        assert!(checks.iter().all(|check| check.status == "WARN"));
+        assert!(
+            checks
+                .iter()
+                .all(|check| !check.detail.contains('\u{2014}')),
+            "{checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .all(|check| !check.detail.contains("sentinel-secret-value")),
+            "{checks:?}"
+        );
+        let joined = checks
+            .iter()
+            .map(|check| check.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "model: 'grok-3'",
+            "auxiliary.vision.model: 'grok-4-fast-non-reasoning'",
+            "May 15, 2026",
+            "web.xai.model: 'grok-build-0.1'",
+            "November 19, 2026",
+            "image_gen.model: 'grok-imagine-image-quality'",
+            "grok-imagine-image-2.0",
+            "November 2, 2026",
+        ] {
+            assert!(joined.contains(expected), "missing {expected}: {joined}");
+        }
+        let guide_check = checks
+            .iter()
+            .find(|check| check.name == XAI_RETIREMENT_GUIDES_CHECK)
+            .unwrap();
+        let first = "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2";
+        let second = "https://docs.x.ai/developers/migration/may-15-retirement";
+        let third = "https://docs.x.ai/developers/release-notes";
+        let ordered = guide_check.detail.find(first).unwrap()
+            < guide_check.detail.find(second).unwrap()
+            && guide_check.detail.find(second).unwrap() < guide_check.detail.find(third).unwrap();
+        assert!(ordered, "{}", guide_check.detail);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn left_core_labs_platforms_report_shipped_and_unbundled_truthfully() {
         let dir = tempfile::tempdir().unwrap();
         let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
@@ -2391,6 +2523,35 @@ mod tests {
         );
         assert!(
             !checks[0].detail.contains("ws://127.0.0.1:9944"),
+            "{}",
+            checks[0].detail
+        );
+
+        // IRC left core one release later (config v68) and still ships
+        // built-in here: the same informational pass names the platform and
+        // keeps the configured server and channel out of the report.
+        std::fs::write(
+            home.config_file(),
+            "platforms:\n  irc:\n    server: irc.example.org\n    channel: '#hermes'\n",
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        check_left_core_labs_platforms(&home, |_| None, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, LEFT_CORE_LABS_CHECK);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0].detail.contains("IRC is now a Hermes Labs plugin"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("still ships built-in"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("irc.example.org"),
             "{}",
             checks[0].detail
         );

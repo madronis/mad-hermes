@@ -504,6 +504,8 @@ fn closes_fence(line: &str, marker: u8, length: usize) -> bool {
 pub const SUMMARY_INPUT_MAX_CHARS: usize = 160_000;
 /// Regions the even sampler keeps of an oversized transcript.
 pub const SAMPLED_INPUT_SLICES: usize = 8;
+/// Smallest fair per-record limit before the sampler starts dropping regions.
+const FAIR_RECORD_FLOOR: usize = 5_500;
 /// Regions the legacy tail keeps of an oversized transcript: its head and its tail.
 pub const LEGACY_SAMPLED_INPUT_SLICES: usize = 2;
 /// Pointer the summarizer request ends with, naming the role-typed turns above it.
@@ -693,15 +695,29 @@ pub struct SampledSummaryInput {
     pub coverage: SummaryInputCoverage,
 }
 
+fn fair_record_limit(lengths: &[usize], budget: usize) -> usize {
+    let mut remaining = budget;
+    let mut ordered = lengths.to_vec();
+    ordered.sort_unstable();
+    for (kept, length) in ordered.iter().copied().enumerate() {
+        let share = remaining / ordered.len().saturating_sub(kept).max(1);
+        if length > share {
+            return share;
+        }
+        remaining = remaining.saturating_sub(length);
+    }
+    ordered.last().copied().unwrap_or(0)
+}
+
 /// Sample complete serialized records while keeping the character bound.
 ///
 /// `max_chars` defaults to [`SUMMARY_INPUT_MAX_CHARS`] and is never below one;
 /// `max_slices` caps the kept regions (the default spreads
 /// [`SAMPLED_INPUT_SLICES`] regions; 2 keeps the head and the tail); the
 /// elision markers name `session_search` only when `recovery_hint` says the
-/// session has it. The newest record is always kept, and a record too large
-/// for one region is shown bounded, so it cannot consume another region's
-/// budget or evict the newest record.
+/// session has it. Records that fit stay whole. Over the cap, every record
+/// stays while one fair limit reaches `FAIR_RECORD_FLOOR`; only below that
+/// floor does region sampling drop records, always retaining the newest one.
 #[must_use]
 pub fn sample_summary_records(
     records: &[String],
@@ -731,6 +747,28 @@ pub fn sample_summary_records(
             coverage: SummaryInputCoverage::new(input_chars, input_chars, count, count),
         };
     }
+    let lengths: Vec<usize> = records
+        .iter()
+        .map(|record| record.chars().count())
+        .collect();
+    let limit = fair_record_limit(&lengths, cap.saturating_sub(separator_chars(count)));
+    if limit >= FAIR_RECORD_FLOOR {
+        let shown: Vec<SampledRecord> = records
+            .iter()
+            .map(|record| bound_oversized_record(record, limit))
+            .collect();
+        let sampled_chars = sum_chars(shown.iter().map(|record| record.text.as_str()));
+        let text = shown
+            .iter()
+            .map(|record| record.text.as_str())
+            .collect::<Vec<_>>()
+            .join(RECORD_SEPARATOR);
+        return SampledSummaryInput {
+            text,
+            slices: vec![SampledSlice { start: 0, shown }],
+            coverage: SummaryInputCoverage::new(input_chars, sampled_chars, count, count),
+        };
+    }
     let regions = max_slices.unwrap_or(SAMPLED_INPUT_SLICES).min(count).max(1);
     // Regions leave at most one gap between each pair; a single region can still
     // leave a gap in front of it, from the first record to where it starts.
@@ -742,7 +780,7 @@ pub fn sample_summary_records(
     let target = (budget / regions).max(1);
     let display: Vec<SampledRecord> = records
         .iter()
-        .map(|record| bound_oversized_record(record, target))
+        .map(|record| bound_oversized_record(record, target.min(FAIR_RECORD_FLOOR)))
         .collect();
     let selected = extend_runs(
         initial_runs(&display, regions, target),
@@ -798,7 +836,7 @@ fn whole_records(records: &[String]) -> Vec<SampledRecord> {
         .collect()
 }
 
-/// Bound an oversized record with an explicit intra-record elision marker.
+/// Bound an oversized record with an explicit marker, keeping head and tail 8:3.
 fn bound_oversized_record(record: &str, limit: usize) -> SampledRecord {
     let total = record.chars().count();
     if total <= limit {
@@ -815,7 +853,7 @@ fn bound_oversized_record(record: &str, limit: usize) -> SampledRecord {
             whole: false,
         };
     }
-    let head = limit.saturating_sub(reserve) / 2;
+    let head = limit.saturating_sub(reserve).saturating_mul(8) / 11;
     let tail = limit.saturating_sub(reserve).saturating_sub(head);
     SampledRecord {
         text: elide_middle(record, head, tail),
@@ -1248,21 +1286,62 @@ impl TypedInput<'_> {
         self.text(Role::Assistant, &marker);
     }
 
-    fn rebuild_calls(&mut self, message: &Message, row: usize, text: &str) {
+    fn rebuild_calls(
+        &mut self,
+        message: &Message,
+        row: usize,
+        original: &str,
+        shown: &str,
+        whole: bool,
+    ) {
         self.close_calls();
+        let cut = !whole || shown != original;
+        let uncut_text = assistant_record_text(original);
+        let prepared: Vec<(String, String, String)> = message
+            .tool_calls
+            .iter()
+            .map(|call| {
+                let name = coerce_tool_name(&call.name, FALLBACK_TOOL_NAME);
+                let raw = match &call.arguments {
+                    Value::String(raw) => raw.clone(),
+                    other => other.to_string(),
+                };
+                let rendered = (self.render_args)(&raw);
+                let arguments = call_arguments(&rendered);
+                (name, rendered, arguments)
+            })
+            .collect();
+        let name_chars = prepared
+            .iter()
+            .map(|(name, _, _)| name.chars().count())
+            .fold(0_usize, usize::saturating_add);
+        let mut lengths = Vec::with_capacity(prepared.len().saturating_add(1));
+        lengths.push(uncut_text.chars().count());
+        lengths.extend(
+            prepared
+                .iter()
+                .map(|(_, _, arguments)| arguments.chars().count()),
+        );
+        let limit = fair_record_limit(&lengths, shown.chars().count().saturating_sub(name_chars));
+        let text = if cut {
+            bound_oversized_record(uncut_text, limit).text
+        } else {
+            uncut_text.to_owned()
+        };
         let mut calls = Vec::with_capacity(message.tool_calls.len());
-        for (position, call) in message.tool_calls.iter().enumerate() {
+        for (position, (call, (name, rendered, arguments))) in
+            message.tool_calls.iter().zip(prepared).enumerate()
+        {
             let key = CallKey {
                 row,
                 call: position,
             };
             let id = call_id_sent(call, row, position);
-            let name = coerce_tool_name(&call.name, FALLBACK_TOOL_NAME);
-            let raw = match &call.arguments {
-                Value::String(raw) => raw.clone(),
-                other => other.to_string(),
+            let arguments = if cut {
+                bounded_call_arguments(&rendered, limit)
+            } else {
+                arguments
             };
-            let arguments = call_arguments(&(self.render_args)(&raw));
             calls.push(ToolCall {
                 id: id.clone(),
                 name: name.clone(),
@@ -1270,8 +1349,7 @@ impl TypedInput<'_> {
             });
             self.open.push((key, id, name));
         }
-        self.out
-            .push(Message::assistant(text.to_owned(), None, calls));
+        self.out.push(Message::assistant(text, None, calls));
     }
 
     fn finish(mut self) -> Vec<Message> {
@@ -1311,17 +1389,34 @@ fn assistant_record_text(record: &str) -> &str {
         .map_or(text, |at| &text[..at])
 }
 
+fn bounded_call_arguments(rendered: &str, limit: usize) -> String {
+    if limit == 0 {
+        return call_arguments("");
+    }
+    let mut arguments = call_arguments(rendered);
+    let mut cut = limit.min(rendered.chars().count());
+    while arguments.chars().count() > limit && cut > 0 {
+        arguments = call_arguments(&bound_oversized_record(rendered, cut).text);
+        cut = cut.saturating_sub(arguments.chars().count().saturating_sub(limit).max(1));
+    }
+    if arguments.chars().count() > limit {
+        call_arguments("")
+    } else {
+        arguments
+    }
+}
+
 /// OpenAI-shape messages for the sampled `slices` (each: a start index and the
 /// records as shown) of `turns`.
 ///
-/// `records` are the serializer's redacted and bounded text, one per turn; a
-/// record the sampler cut stays text, since rebuilding its calls would undo
-/// the input cap. Only `is_real_user` rows keep the user role: synthetic user
-/// rows, tool output and elision markers arrive as assistant text, so text a
-/// tool printed can never pass for the user's words. `render_args` is the
-/// serializer's redact-and-cap for tool-call arguments, applied again here
-/// before the arguments are sent. Pairing is repaired, so every rebuilt call
-/// has exactly one result.
+/// `records` are the serializer's redacted, uncut text, one per turn. A cut
+/// assistant record still rebuilds structured calls with prose and arguments
+/// bounded inside its display size, so its results keep the tool role. Only
+/// `is_real_user` rows keep the user role: synthetic user rows, tool output and
+/// elision markers arrive as assistant text, so text a tool printed can never
+/// pass for the user's words. `render_args` is the serializer's redact-and-cap
+/// for tool-call arguments, applied again here before the arguments are sent.
+/// Pairing is repaired, so every rebuilt call has exactly one result.
 #[must_use]
 pub fn typed_summary_messages<M>(
     turns: &[M],
@@ -1393,12 +1488,9 @@ impl TypedInput<'_> {
             }
             return;
         }
-        let rebuildable = message.role == Role::Assistant
-            && whole
-            && shown == original
-            && !message.tool_calls.is_empty();
+        let rebuildable = message.role == Role::Assistant && !message.tool_calls.is_empty();
         if rebuildable {
-            self.rebuild_calls(message, index, assistant_record_text(shown));
+            self.rebuild_calls(message, index, original, shown, whole);
             return;
         }
         let text = strip_record_lead(shown, ASSISTANT_RECORD_LEAD);
@@ -1750,6 +1842,142 @@ mod tests {
     }
 
     #[test]
+    fn fair_record_limit_is_the_largest_water_level_that_fits() {
+        for (lengths, budget) in [
+            (vec![12_000, 12_000, 500], 12_000),
+            (vec![1, 2, 3, 4], 5),
+            (vec![100, 100], 0),
+            (vec![0, 0, 0], 7),
+        ] {
+            let limit = super::fair_record_limit(&lengths, budget);
+            let used: usize = lengths.iter().map(|length| (*length).min(limit)).sum();
+            assert!(used <= budget, "{lengths:?} budget {budget}");
+            if limit < lengths.iter().copied().max().unwrap_or(0) {
+                let next: usize = lengths
+                    .iter()
+                    .map(|length| (*length).min(limit.saturating_add(1)))
+                    .sum();
+                assert!(next > budget, "{lengths:?} budget {budget}");
+            }
+        }
+        assert_eq!(super::fair_record_limit(&[], 100), 0);
+    }
+
+    #[test]
+    fn bounded_records_keep_midpoint_facts_with_the_eight_three_split() {
+        let fact = "PLANTED-MIDPOINT-FACT";
+        let record = format!("{}{fact}{}", "x".repeat(3_500), "y".repeat(8_500));
+        let bounded = super::bound_oversized_record(&record, 5_500);
+        assert!(bounded.text.contains(fact));
+        assert!(!bounded.whole);
+        assert!(bounded.text.chars().count() <= 5_500);
+    }
+
+    #[test]
+    fn cut_parallel_calls_stay_structured_with_tool_results_inside_the_cap() {
+        for log_count in [25_usize, 40] {
+            for regions in [None, Some(2)] {
+                let arguments = (0..6)
+                    .map(|index| {
+                        format!(
+                            "{{\"path\":\"out{index}.txt\",\"content\":\"{}\"}}",
+                            "a".repeat(1_400)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let ids = (0..6)
+                    .map(|index| format!("par_{index}"))
+                    .collect::<Vec<_>>();
+                let calls = (0..6)
+                    .map(|index| (ids[index].as_str(), "write_file", arguments[index].as_str()))
+                    .collect::<Vec<_>>();
+                let mut turns = vec![user_turn("write the files")];
+                let mut records = vec![user_record("write the files")];
+                turns.push(calls_row(&calls));
+                records.push(calls_record(
+                    "Writing six files.",
+                    &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+                ));
+                for index in 0..6 {
+                    let id = format!("par_{index}");
+                    let result = format!("RESULTFACT{index}QZ {}", "r".repeat(200));
+                    turns.push(tool_row(&id, &result));
+                    records.push(result_record(&id, &result));
+                }
+                for index in 0..log_count {
+                    let id = format!("log_{index}");
+                    turns.push(calls_row(&[(id.as_str(), "read_file", "{}")]));
+                    records.push(calls_record("", &["{}"]));
+                    let result = format!("LOGFACT{index}QZ {}", "x".repeat(12_000));
+                    turns.push(tool_row(&id, &result));
+                    records.push(result_record(&id, &result));
+                }
+                assert!(sum_record_chars(&records) > 160_000);
+                let sampled = sample(&records, Some(160_000), true, regions);
+                let shown_parallel = sampled
+                    .slices
+                    .iter()
+                    .flat_map(|slice| slice.shown.iter())
+                    .find(|shown| shown.text.contains("Writing six files."));
+                assert!(shown_parallel.is_some_and(|shown| !shown.whole));
+
+                let messages = typed_summary_messages(
+                    &turns,
+                    &records,
+                    &sampled.slices,
+                    &is_real_user,
+                    &identity_args,
+                    true,
+                );
+                assert_well_formed(&messages);
+                let issued = messages
+                    .iter()
+                    .flat_map(|message| message.tool_calls.iter())
+                    .filter(|call| call.id.starts_with("par_"))
+                    .collect::<Vec<_>>();
+                assert_eq!(issued.len(), 6);
+                for call in issued {
+                    let Value::String(raw) = &call.arguments else {
+                        panic!("structured arguments must be strings");
+                    };
+                    assert!(
+                        serde_json::from_str::<Value>(raw).is_ok_and(|value| value.is_object())
+                    );
+                }
+                for index in 0..6 {
+                    let id = format!("par_{index}");
+                    let result = messages
+                        .iter()
+                        .find(|message| message.tool_call_id.as_deref() == Some(id.as_str()));
+                    assert!(result.is_some_and(|message| {
+                        message.role == Role::Tool
+                            && message.content.contains(&format!("RESULTFACT{index}QZ"))
+                    }));
+                }
+                let sent: usize = messages
+                    .iter()
+                    .map(|message| {
+                        message.content.chars().count()
+                            + message
+                                .tool_calls
+                                .iter()
+                                .map(|call| match &call.arguments {
+                                    Value::String(raw) => raw.chars().count(),
+                                    other => other.to_string().chars().count(),
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum();
+                assert!(sent <= 160_000, "{sent} sent, log_count {log_count}");
+            }
+        }
+    }
+
+    fn sum_record_chars(records: &[String]) -> usize {
+        records.iter().map(|record| record.chars().count()).sum()
+    }
+
+    #[test]
     fn elision_markers_group_thousands_and_name_the_hint_on_request() {
         assert_eq!(
             records_elided_marker(1_000, 2_500, 123_456, true),
@@ -2020,7 +2248,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_record_stays_text_and_strict_names_and_sent_arguments_are_rebuilt() {
+    fn cut_calls_keep_structure_and_plain_cut_text_stays_text() {
         let mut turns = vec![
             calls_row(&[("c1", "bad name!", "{\"q\": \"x\"}")]),
             tool_row("c1", "output"),
@@ -2081,7 +2309,7 @@ mod tests {
             .filter(|message| !message.tool_calls.is_empty())
             .map(|message| message.tool_calls.len())
             .collect::<Vec<_>>();
-        assert_eq!(rebuilt, vec![1]);
+        assert_eq!(rebuilt, vec![1, 1]);
     }
 
     #[test]
@@ -2153,5 +2381,12 @@ mod tests {
         );
 
         assert_eq!(kept(&[], &[], &[]).len(), 0);
+    }
+
+    #[test]
+    fn bounded_call_arguments_at_zero_returns_valid_json_object() {
+        let bounded = super::bounded_call_arguments("large tool argument payload", 0);
+        assert_eq!(bounded, "{\"arguments\":\"\"}");
+        assert!(serde_json::from_str::<serde_json::Value>(&bounded).is_ok());
     }
 }

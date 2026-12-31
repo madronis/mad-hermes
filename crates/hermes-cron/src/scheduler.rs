@@ -20,6 +20,7 @@ use tokio::task::{JoinError, JoinSet};
 use uuid::Uuid;
 
 use crate::delivery::{DeliveryItem, DeliveryPresentation, DeliveryQueue};
+use crate::session_events::CronSessionEventHost;
 use crate::unreachable_retry::{
     FailedTurn, FailedTurnError, PlannedRetry, RETRY_DELAYS_SECONDS, RetryPlan,
     UnreachableRetryLadder, UnreachableRetryState, failed_turn_error, is_model_unreachable_failure,
@@ -162,6 +163,18 @@ pub trait JobExecutor: Send + Sync {
     ) -> JobFuture<'_> {
         self.execute(job)
     }
+
+    /// The session-event host this executor rides with, when it owns one.
+    ///
+    /// Production executors that resolve a gateway-owned session authority
+    /// (the live progress of `crate::session_events`) carry their host with
+    /// them, so a scheduler built with `with_executor` alone still wires its
+    /// claimed runs without a separate builder step. The scheduler consults
+    /// this only for claimed scheduled runs - a manual run has no owning
+    /// execution and never wires events. The default resolves nothing.
+    fn session_event_host(&self) -> Option<&dyn CronSessionEventHost> {
+        None
+    }
 }
 
 impl<F> JobExecutor for F
@@ -207,6 +220,10 @@ pub struct CronScheduler {
     default_executor: Option<Arc<dyn JobExecutor>>,
     /// Profile home whose built-in ticker heartbeat this scheduler refreshes.
     heartbeat_home: Option<std::path::PathBuf>,
+    /// Host that wires a claimed run's live progress into its gateway-owned
+    /// session (`crate::session_events`). Only claimed scheduled runs wire
+    /// events; a manual run has no owning execution.
+    session_event_host: Option<Arc<dyn CronSessionEventHost>>,
     /// The automatic re-run ladder for jobs whose model was unreachable
     /// (`cron.retry_unreachable`, on unless disabled). The ladder itself keeps
     /// no state: what each job has parked is persisted in `store`, so a
@@ -274,6 +291,7 @@ impl CronScheduler {
             delivery_queue: None,
             default_executor: None,
             heartbeat_home: default_heartbeat_home(),
+            session_event_host: None,
             unreachable_retries: UnreachableRetryLadder::default(),
             #[cfg(test)]
             fail_next_ticks: std::sync::atomic::AtomicUsize::new(0),
@@ -409,6 +427,20 @@ impl CronScheduler {
     /// Attach the executor used by [`CronScheduler::run_now`].
     pub fn with_executor(mut self, executor: Arc<dyn JobExecutor>) -> Self {
         self.default_executor = Some(executor);
+        self
+    }
+
+    /// Attach the host that wires a claimed run's live progress into its
+    /// gateway-owned session.
+    ///
+    /// Only claimed scheduled runs wire events, mirroring the upstream
+    /// `wire_cron_session_events` call an owned execution makes before the
+    /// agent runs; a manual run has no owning execution and wires nothing.
+    /// Wiring is best effort and never gates the run: an observer failure or
+    /// a viewer detaching mid-run cannot alter, block, or mutate the job's
+    /// execution or outcome.
+    pub fn with_session_event_host(mut self, host: Arc<dyn CronSessionEventHost>) -> Self {
+        self.session_event_host = Some(host);
         self
     }
 
@@ -1260,6 +1292,32 @@ impl CronScheduler {
             "worker_memory_max_bytes": worker_memory_max_bytes,
         });
         tracing::info!(event = %started, "cron job dispatch started");
+
+        // A claimed run publishes live progress to its session's viewers when
+        // a host is attached - explicitly, or through the executor the run is
+        // about to ride with. The call happens before the agent runs, mirrors
+        // the upstream owned-execution wiring, and is best effort: a host that
+        // refuses or panics, or a viewer detaching mid-run, never alters,
+        // blocks, or mutates the scheduled job's execution or outcome.
+        if let Some(claim) = claim.as_ref() {
+            let host = self
+                .session_event_host
+                .as_deref()
+                .or_else(|| executor.session_event_host());
+            if let Some(host) = host {
+                let wiring = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.wire_claimed_run(&job, claim.generation);
+                }));
+                if wiring.is_err() {
+                    tracing::warn!(
+                        job_id = %redact_log_text(&job.id, secrets),
+                        generation = claim.generation,
+                        "cron session event host panicked while wiring the claimed run; \
+                         the observer failure is dropped"
+                    );
+                }
+            }
+        }
 
         let dispatch_job = duplicate_job(&job);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -2635,6 +2693,151 @@ mod tests {
         store.upsert_cron_job(&job).unwrap();
     }
 
+    /// Host recording every claimed run it was asked to wire.
+    struct RecordingHost {
+        calls: Mutex<Vec<(String, i64)>>,
+    }
+
+    impl RecordingHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, i64)> {
+            lock_mutex(&self.calls).clone()
+        }
+    }
+
+    impl CronSessionEventHost for RecordingHost {
+        fn wire_claimed_run(&self, job: &CronJobRecord, generation: i64) {
+            lock_mutex(&self.calls).push((job.id.clone(), generation));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_scheduled_run_wires_session_events_and_a_manual_run_does_not() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let host = RecordingHost::new();
+        let scheduler = Arc::new(
+            CronScheduler::new(Arc::clone(&store), 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_session_event_host(Arc::clone(&host) as Arc<dyn CronSessionEventHost>),
+        );
+        let job = create_job(&scheduler, "sessioned", "* * * * *");
+        let now = utc(2026, 12, 26, 9, 0);
+        mark_due(&store, &job.id, now);
+
+        scheduler.tick_once(now, &success_executor()).await.unwrap();
+        let calls = host.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, job.id);
+        assert!(calls[0].1 > 0, "the claim generation rides the wiring");
+
+        // A manual run has no owning execution: it wires nothing.
+        scheduler
+            .run_job_now(&job.id, now, &success_executor())
+            .await
+            .unwrap();
+        assert_eq!(host.calls().len(), 1);
+    }
+
+    /// Host that unwinds instead of wiring, as a broken observer would.
+    struct PanickingHost;
+
+    impl CronSessionEventHost for PanickingHost {
+        fn wire_claimed_run(&self, _job: &CronJobRecord, _generation: i64) {
+            panic!("host exploded while wiring the claimed run");
+        }
+    }
+
+    /// Executor that carries a session-event host with it, the production
+    /// shape for a backend that resolves a gateway-owned session authority.
+    struct ExecutorOwnedHost {
+        calls: Mutex<Vec<(String, i64)>>,
+    }
+
+    impl ExecutorOwnedHost {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, i64)> {
+            lock_mutex(&self.calls).clone()
+        }
+    }
+
+    impl JobExecutor for ExecutorOwnedHost {
+        fn execute(&self, _job: CronJobRecord) -> JobFuture<'_> {
+            Box::pin(async {
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary: "completed".to_owned(),
+                    ..JobDispatchResult::default()
+                })
+            })
+        }
+
+        fn session_event_host(&self) -> Option<&dyn CronSessionEventHost> {
+            Some(self)
+        }
+    }
+
+    impl CronSessionEventHost for ExecutorOwnedHost {
+        fn wire_claimed_run(&self, job: &CronJobRecord, generation: i64) {
+            lock_mutex(&self.calls).push((job.id.clone(), generation));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_session_event_host_never_alters_the_scheduled_run() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = Arc::new(
+            CronScheduler::new(Arc::clone(&store), 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_session_event_host(Arc::new(PanickingHost) as Arc<dyn CronSessionEventHost>),
+        );
+        let job = create_job(&scheduler, "panicky", "* * * * *");
+        let now = utc(2026, 12, 26, 9, 0);
+        mark_due(&store, &job.id, now);
+
+        // The host unwinds inside the wiring call and is contained: the
+        // scheduled run still executes and records its clean outcome.
+        scheduler.tick_once(now, &success_executor()).await.unwrap();
+        let runs = store.list_cron_runs(&job.id, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "success");
+    }
+
+    #[tokio::test]
+    async fn an_executor_owned_session_event_host_wires_claimed_runs_only() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let executor = Arc::new(ExecutorOwnedHost::new());
+        // No explicit host: the scheduler consults the executor it dispatches
+        // through, the production wiring path.
+        let scheduler =
+            Arc::new(CronScheduler::new(Arc::clone(&store), 1, MissedRunPolicy::RunOnce).unwrap());
+        let job = create_job(&scheduler, "executor-owned", "* * * * *");
+        let now = utc(2026, 12, 26, 9, 0);
+        mark_due(&store, &job.id, now);
+
+        scheduler.tick_once(now, &*executor).await.unwrap();
+        let calls = executor.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, job.id);
+        assert!(calls[0].1 > 0, "the claim generation rides the wiring");
+
+        // A manual run has no owning execution: it wires nothing.
+        scheduler
+            .run_job_now(&job.id, now, &*executor)
+            .await
+            .unwrap();
+        assert_eq!(executor.calls().len(), 1);
+    }
+
     #[test]
     fn cron_spread_validation_rejects_negative_and_excessive_values() {
         for value in [0, 1, MAX_CRON_SPREAD_SECS] {
@@ -2885,8 +3088,8 @@ mod tests {
             .collect_due_jobs_with_spread(before, None, Some(&spread))
             .await
             .unwrap();
-        assert!(held_back.ready.is_empty());
-        assert!(held_back.failed_schedules.is_empty());
+        assert_eq!(held_back.ready.len(), 0);
+        assert_eq!(held_back.failed_schedules.len(), 0);
         assert_eq!(
             store.get_cron_job(&job.id).unwrap().unwrap().next_run_at,
             Some(scheduled_at)
@@ -2900,7 +3103,7 @@ mod tests {
         assert_eq!(due.ready.len(), 1);
         assert_eq!(due.ready[0].scheduled_at, scheduled_at);
         assert_eq!(due.ready[0].job.next_run_at, Some(scheduled_at));
-        assert!(due.failed_schedules.is_empty());
+        assert_eq!(due.failed_schedules.len(), 0);
         assert_eq!(
             store.get_cron_job(&job.id).unwrap().unwrap().next_run_at,
             Some(scheduled_at)
@@ -2932,7 +3135,7 @@ mod tests {
         assert_eq!(job.schedule, "30 9 * * *");
         assert!(job.enabled);
         assert!(job.next_run_at.is_some());
-        assert!(!job.id.is_empty());
+        assert_ne!(job.id.len(), 0);
         assert_eq!(scheduler.list_jobs().unwrap().len(), 1);
 
         let paused = scheduler.set_enabled(&job.id, false).unwrap();
@@ -2943,7 +3146,7 @@ mod tests {
         assert!(resumed.next_run_at.is_some());
         assert!(scheduler.delete_job(&job.id).unwrap());
         assert!(!scheduler.delete_job(&job.id).unwrap());
-        assert!(scheduler.list_jobs().unwrap().is_empty());
+        assert_eq!(scheduler.list_jobs().unwrap().len(), 0);
     }
 
     #[test]
@@ -3474,7 +3677,7 @@ mod tests {
 
         let runs = scheduler.tick_once(now, &executor).await.unwrap();
         drop(guard);
-        assert!(runs.is_empty());
+        assert_eq!(runs.len(), 0);
         assert!(!executed.load(std::sync::atomic::Ordering::SeqCst));
         let captured = String::from_utf8_lossy(&buffer.0.lock().unwrap().clone()).into_owned();
         assert!(!captured.contains("cron job dispatch started"));
@@ -4178,7 +4381,7 @@ mod tests {
             matches!(&error, HermesError::Validation(message) if message == "schedule has no future occurrence"),
             "unexpected error: {error}"
         );
-        assert!(scheduler.list_jobs().unwrap().is_empty());
+        assert_eq!(scheduler.list_jobs().unwrap().len(), 0);
     }
 
     #[test]
@@ -4196,7 +4399,7 @@ mod tests {
                 Err(HermesError::Validation(message)) if message.contains("control characters")
             ));
         }
-        assert!(scheduler.list_jobs().unwrap().is_empty());
+        assert_eq!(scheduler.list_jobs().unwrap().len(), 0);
     }
 
     #[test]
@@ -4243,7 +4446,7 @@ mod tests {
                 "expected unsafe platform rejection for {platform:?}"
             );
         }
-        assert!(scheduler.list_jobs().unwrap().is_empty());
+        assert_eq!(scheduler.list_jobs().unwrap().len(), 0);
     }
 
     #[test]
@@ -4279,7 +4482,7 @@ mod tests {
                 "expected unsafe target rejection for {target:?}"
             );
         }
-        assert!(scheduler.list_jobs().unwrap().is_empty());
+        assert_eq!(scheduler.list_jobs().unwrap().len(), 0);
     }
 
     #[test]
@@ -5248,7 +5451,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(runs.is_empty());
+        assert_eq!(runs.len(), 0);
         assert!(store.list_cron_runs(&job.id, 10).unwrap().is_empty());
         assert_eq!(queue.status().unwrap().pending, 0);
         assert!(store.get_cron_job(&job.id).unwrap().is_none());

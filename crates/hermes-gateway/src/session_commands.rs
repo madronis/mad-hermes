@@ -121,6 +121,8 @@ pub enum ViewerRead {
     Profile,
     /// Profile and chat-workspace skill names.
     Skills,
+    /// The session's persisted `/model` route status.
+    Model,
 }
 
 impl ViewerRead {
@@ -136,6 +138,7 @@ impl ViewerRead {
             Self::Whoami => "whoami",
             Self::Profile => "profile",
             Self::Skills => "skills",
+            Self::Model => "model",
         }
     }
 }
@@ -230,6 +233,9 @@ pub struct CommandRefusal {
     pub field: String,
     /// Redacted explanation naming only the owning surface.
     pub detail: String,
+    /// Owning messaging app token for chat controls, omitted for non-chat
+    /// sessions (api, cron, ...).
+    pub platform: Option<String>,
 }
 
 impl std::fmt::Display for CommandRefusal {
@@ -244,11 +250,19 @@ impl CommandRefusal {
     /// Serialize this refusal into the upstream JSON-RPC data shape.
     #[must_use]
     pub fn data(&self) -> Value {
-        json!({
-            "reason": self.reason,
-            "field": self.field,
-            "detail": self.detail,
-        })
+        let mut data = Map::new();
+        data.insert("reason".to_owned(), Value::String(self.reason.clone()));
+        data.insert("field".to_owned(), Value::String(self.field.clone()));
+        data.insert("detail".to_owned(), Value::String(self.detail.clone()));
+        if let Some(platform) = self
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|platform| !platform.is_empty())
+        {
+            data.insert("platform".to_owned(), Value::String(platform.to_owned()));
+        }
+        Value::Object(data)
     }
 
     /// Convert this refusal to JSON-RPC code, message, and structured data.
@@ -258,18 +272,26 @@ impl CommandRefusal {
     }
 
     fn unsupported(platform: &str, label: &str) -> Self {
-        let platform = normalized_platform_label(platform);
-        let where_owned = if is_messaging_platform(platform) {
+        // The owning app token is normalized so a stored label's casing
+        // (`Telegram`) never leaks into the wire refusal's platform key or
+        // its detail line.
+        let platform = normalized_platform_label(platform)
+            .trim()
+            .to_ascii_lowercase();
+        let where_owned = if is_messaging_platform(&platform) {
             format!("the {platform} chat that owns this session")
         } else if platform.is_empty() {
             "the session that owns this conversation".to_owned()
         } else {
             format!("the {platform} session")
         };
+        let platform =
+            (is_messaging_platform(&platform) && !platform.is_empty()).then_some(platform);
         Self {
             reason: "unsupported_command".to_owned(),
             field: "session_source".to_owned(),
             detail: format!("{label} runs in {where_owned}, not from this viewer"),
+            platform,
         }
     }
 
@@ -278,11 +300,13 @@ impl CommandRefusal {
             reason: "unsupported_command".to_owned(),
             field: "command".to_owned(),
             detail: "This command is not available from this viewer".to_owned(),
+            platform: None,
         }
     }
 }
 
 /// A production dispatch refusal carrying optional structured JSON-RPC data.
+#[derive(Debug)]
 pub(crate) struct RpcRefusal {
     pub(crate) code: i64,
     pub(crate) message: String,
@@ -409,6 +433,7 @@ pub fn parse_slash_command(input: &str) -> Result<SessionCommand, String> {
         "whoami" => Some(ViewerRead::Whoami),
         "profile" => Some(ViewerRead::Profile),
         "skills" if skills_command_is_read(arguments) => Some(ViewerRead::Skills),
+        "model" if arguments.is_empty() => Some(ViewerRead::Model),
         _ => None,
     };
     if let Some(read) = read {
@@ -733,6 +758,155 @@ pub(crate) fn slash_params_error(message: String) -> RpcRefusal {
     RpcRefusal::ordinary(-32602, message)
 }
 
+/// The read-only `/model` status of one stored session.
+///
+/// Bare `/model` is a viewer read: it rehydrates the session's persisted
+/// route pick (the record the last finished turn wrote) so the status names
+/// the model and endpoint the next reply actually runs on, and resolves the
+/// current custom endpoint's own key by origin from the profile config. No
+/// write is attempted and no previous route's key ever travels to a different
+/// address.
+pub(crate) fn model_route_status(
+    store: &hermes_storage::StateStore,
+    session_id: &SessionId,
+    args: &str,
+    config: Option<&HermesConfig>,
+    raw_config: Option<&Value>,
+) -> Result<Value, RpcRefusal> {
+    let request = crate::model_route::parse_model_switch_args(args);
+    if !request.errors.is_empty() {
+        return Err(slash_params_error(request.errors.join("; ")));
+    }
+    if !request.is_listing() {
+        return Err(slash_params_error(
+            "/model without arguments is the only viewer read; pass a model on the submit path"
+                .to_owned(),
+        ));
+    }
+    let metadata = store
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .ok_or_else(|| RpcRefusal::ordinary(-32004, "Session not found".to_owned()))?;
+    // The raw profile config names the provider entries an endpoint key can
+    // resolve from; the typed config is the fallback shape when no raw YAML
+    // is attached.
+    let typed_json;
+    let profile_config = if let Some(raw) = raw_config {
+        Some(raw)
+    } else {
+        typed_json = config.and_then(|config| serde_json::to_value(config).ok());
+        typed_json.as_ref()
+    };
+    let ran = store
+        .session_metadata_value(session_id)
+        .ok()
+        .flatten()
+        .and_then(|route| {
+            route
+                .get(crate::model_route::CONTEXT_ROUTE_MODEL_CONFIG_KEY)
+                .cloned()
+        });
+    let env = crate::model_route::process_env_map();
+    let configured_route = |provider: &str| {
+        let base_url = profile_config.map_or_else(String::new, |config| {
+            crate::model_route::configured_url(config, provider, None, &env)
+        });
+        (!base_url.is_empty()).then(|| crate::model_route::ConfiguredRoute {
+            provider: provider.to_owned(),
+            model: String::new(),
+            base_url,
+        })
+    };
+    let provider_is_gone = |provider: &str, base_url: Option<&str>| {
+        crate::model_route::is_custom_endpoint(provider)
+            && profile_config.is_some_and(|config| {
+                crate::model_route::configured_endpoint_runtime(
+                    Some(config),
+                    provider,
+                    base_url.unwrap_or_default(),
+                )
+                .is_none()
+                    && crate::model_route::configured_url(config, provider, None, &env).is_empty()
+            })
+    };
+    let is_foreign_provider_endpoint = |provider: &str, base_url: &str| {
+        crate::model_route::is_custom_endpoint(provider)
+            && profile_config.is_some_and(|config| {
+                let configured = crate::model_route::configured_url(config, provider, None, &env);
+                !configured.is_empty()
+                    && !crate::model_route::same_base_url_origin(base_url, &configured)
+            })
+    };
+    let resolvers = crate::model_route::ModelPickResolvers {
+        provider_is_gone: &provider_is_gone,
+        configured_route: &configured_route,
+        is_foreign_provider_endpoint: &is_foreign_provider_endpoint,
+    };
+    let pick = crate::model_route::chosen_model_pick(ran.as_ref(), &resolvers);
+    // The model the next reply runs on: a rehydrated pick when the session
+    // carries one, else the session's current model.
+    let active_model = if pick.model.is_empty() {
+        metadata.model.clone()
+    } else {
+        pick.model.clone()
+    };
+    let provider = if pick.provider.is_empty() {
+        metadata.provider.clone()
+    } else {
+        pick.provider.clone()
+    };
+    let base_url = if pick.base_url.is_empty() {
+        profile_config.map_or_else(String::new, |raw| {
+            crate::model_route::configured_url(raw, &provider, None, &env)
+        })
+    } else {
+        pick.base_url.clone()
+    };
+    // The endpoint key is resolved for the address the next reply runs on,
+    // from the profile config entry that names that provider or serves that
+    // origin. A different origin never lends its key.
+    let context = crate::model_route::ModelSwitchContext {
+        current_provider: provider.clone(),
+        current_model: active_model.clone(),
+        current_base_url: base_url.clone(),
+        current_api_key: String::new(),
+        under_pick: (
+            pick.provider.clone(),
+            pick.model.clone(),
+            pick.base_url.clone(),
+        ),
+    }
+    .with_endpoint_key(
+        &|candidate_provider, _candidate_model, candidate_base_url| {
+            crate::model_route::configured_endpoint_runtime(
+                profile_config,
+                candidate_provider,
+                candidate_base_url,
+            )
+        },
+    );
+    // The saved window rides the persisted route when the turn recorded one;
+    // a route without a window reports none rather than a guess.
+    let context_max = ran
+        .as_ref()
+        .and_then(|route| route.get("context_length").and_then(Value::as_u64))
+        .unwrap_or(0);
+    Ok(json!({
+        "session_id": session_id.as_str(),
+        "model": active_model,
+        "provider": context.current_provider,
+        "base_url": context.current_base_url,
+        "endpoint_key_resolved": !context.current_api_key.is_empty(),
+        "pick": {
+            "model": pick.model,
+            "provider": pick.provider,
+            "base_url": pick.base_url,
+        },
+        "context_max": context_max,
+    }))
+}
+
 pub(crate) fn bounded_slash_command(object: &Map<String, Value>) -> Result<&str, RpcRefusal> {
     let Some(value) = object.get("command") else {
         return Err(slash_params_error("slash.exec requires command".to_owned()));
@@ -748,4 +922,255 @@ pub(crate) fn bounded_slash_command(object: &Map<String, Value>) -> Result<&str,
         ));
     }
     Ok(command.trim())
+}
+
+/// The arguments a submitted slash command carries after its name.
+///
+/// `/model glm-5` names `glm-5`; bare `/model` names nothing. The command
+/// name itself is never included, so a viewer read can classify the same
+/// submission the dispatcher admitted.
+#[must_use]
+pub fn slash_command_arguments(input: &str) -> &str {
+    input
+        .strip_prefix('/')
+        .and_then(|body| body.split_once(char::is_whitespace))
+        .map_or("", |(_, rest)| rest.trim())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messaging_control_refusals_carry_the_owning_platform_but_non_chat_ones_do_not() {
+        let command = SessionCommand::control("/goal");
+        let refusal = admit_session_command(false, "Telegram", &command).unwrap_err();
+        let data = refusal.data();
+        assert_eq!(data["reason"], "unsupported_command");
+        assert_eq!(data["field"], "session_source");
+        assert_eq!(data["platform"], "telegram");
+        assert_eq!(
+            data["detail"],
+            "/goal runs in the telegram chat that owns this session, not from this viewer"
+        );
+        assert_eq!(
+            data.as_object().map(serde_json::Map::len),
+            Some(4),
+            "only the owning app token is added"
+        );
+
+        let refusal = admit_session_command(false, "api", &command).unwrap_err();
+        let data = refusal.data();
+        assert_eq!(
+            data["detail"],
+            "/goal runs in the api session, not from this viewer"
+        );
+        assert!(data.get("platform").is_none());
+
+        let read = SessionCommand::viewer_read(ViewerRead::Status);
+        assert_eq!(
+            admit_session_command(false, "telegram", &read).unwrap(),
+            SessionAdmission::ViewerRead
+        );
+    }
+
+    #[test]
+    fn model_route_status_rehydrates_the_persisted_pick_read_only() {
+        let store = hermes_storage::StateStore::open_in_memory().unwrap();
+        let session = SessionId("telegram--1001".to_owned());
+        let now = time::OffsetDateTime::now_utc();
+        store
+            .create_session(&hermes_core::SessionMetadata {
+                id: session.clone(),
+                title: "Chat".to_owned(),
+                platform: "telegram".to_owned(),
+                provider: "test".to_owned(),
+                model: "test".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: hermes_core::TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+                turn_started_at: None,
+            })
+            .unwrap();
+        // A `/model` with a target is a submit, never a viewer read.
+        for args in ["glm-5", "--session glm-5"] {
+            let error = model_route_status(&store, &session, args, None, None).unwrap_err();
+            assert_eq!(error.code, -32602, "{args}");
+        }
+        // Bare `/model` rehydrates the persisted route pick.
+        store
+            .set_session_metadata_value(
+                &session,
+                &serde_json::json!({
+                    "_context_route": {
+                        "model": "glm-5",
+                        "provider": "openrouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "context_length": 128_000
+                    }
+                }),
+            )
+            .unwrap();
+        let status = model_route_status(&store, &session, "", None, None).unwrap();
+        assert_eq!(status["pick"]["model"], "glm-5");
+        assert_eq!(status["pick"]["provider"], "openrouter");
+        assert_eq!(status["pick"]["base_url"], "https://openrouter.ai/api/v1");
+        assert_eq!(status["context_max"], 128_000);
+        assert_eq!(status["model"], "glm-5");
+        // An unknown session refuses as not found.
+        let error =
+            model_route_status(&store, &SessionId("telegram--2".to_owned()), "", None, None)
+                .unwrap_err();
+        assert_eq!(error.code, -32004);
+    }
+
+    #[test]
+    fn model_route_status_resolves_the_matching_endpoints_own_key() {
+        let store = hermes_storage::StateStore::open_in_memory().unwrap();
+        let session = SessionId("telegram--2002".to_owned());
+        let now = time::OffsetDateTime::now_utc();
+        store
+            .create_session(&hermes_core::SessionMetadata {
+                id: session.clone(),
+                title: "Chat".to_owned(),
+                platform: "telegram".to_owned(),
+                provider: "custom:alpha".to_owned(),
+                model: "alpha-one".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: hermes_core::TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+                turn_started_at: None,
+            })
+            .unwrap();
+        store
+            .set_session_metadata_value(
+                &session,
+                &serde_json::json!({
+                    "_context_route": {
+                        "model": "alpha-one",
+                        "provider": "custom:alpha",
+                        "base_url": "http://127.0.0.1:9001/v1"
+                    }
+                }),
+            )
+            .unwrap();
+        let config = serde_json::json!({
+            "providers": {
+                "custom:alpha": {
+                    "base_url": "http://127.0.0.1:9001/v1",
+                    "api_key": "KEY_ALPHA"
+                },
+                "custom:beta": {
+                    "base_url": "http://127.0.0.1:9002/v1",
+                    "api_key": "KEY_BETA"
+                }
+            }
+        });
+        // The endpoint the pick names resolves its own key.
+        let status = model_route_status(&store, &session, "", None, Some(&config)).unwrap();
+        assert_eq!(status["base_url"], "http://127.0.0.1:9001/v1");
+        assert_eq!(status["endpoint_key_resolved"], true);
+        // A different origin never lends its key: without any matching entry
+        // the status still reads, but no key was resolved.
+        let keyless = serde_json::json!({
+            "providers": {
+                "custom:beta": {
+                    "base_url": "http://127.0.0.1:9002/v1",
+                    "api_key": "KEY_BETA"
+                }
+            }
+        });
+        let status = model_route_status(&store, &session, "", None, Some(&keyless)).unwrap();
+        assert_eq!(status["endpoint_key_resolved"], false);
+    }
+
+    #[test]
+    fn typed_config_upstream_resolves_a_saved_custom_route() {
+        let store = hermes_storage::StateStore::open_in_memory().unwrap();
+        let session = SessionId("typed-route".to_owned());
+        let now = time::OffsetDateTime::now_utc();
+        store
+            .create_session(&hermes_core::SessionMetadata {
+                id: session.clone(),
+                title: "Chat".to_owned(),
+                platform: "telegram".to_owned(),
+                provider: "custom:typed".to_owned(),
+                model: "typed-model".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: hermes_core::TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+                turn_started_at: None,
+            })
+            .unwrap();
+        store
+            .set_session_metadata_value(
+                &session,
+                &serde_json::json!({
+                    "_context_route": {
+                        "model": "typed-model",
+                        "provider": "custom:typed",
+                        "base_url": ""
+                    }
+                }),
+            )
+            .unwrap();
+        let mut config = HermesConfig::default();
+        config.upstream.insert(
+            "providers".to_owned(),
+            serde_json::json!({
+                "custom:typed": {
+                    "base_url": "https://typed.example/v1",
+                    "api_key": "TYPED_KEY"
+                }
+            }),
+        );
+        let status = model_route_status(&store, &session, "", Some(&config), None).unwrap();
+        assert_eq!(status["pick"]["base_url"], "https://typed.example/v1");
+        assert_eq!(status["base_url"], "https://typed.example/v1");
+        assert_eq!(status["endpoint_key_resolved"], true);
+    }
+
+    #[test]
+    fn slash_arguments_follow_the_command_name() {
+        assert_eq!(slash_command_arguments("/model"), "");
+        assert_eq!(slash_command_arguments("/model glm-5"), "glm-5");
+        assert_eq!(slash_command_arguments("/model  glm-5  "), "glm-5");
+        assert_eq!(slash_command_arguments("plain text"), "");
+        assert_eq!(slash_command_arguments("/usage reset"), "reset");
+    }
+
+    #[test]
+    fn bare_model_is_a_viewer_read_and_a_targeted_model_is_a_control() {
+        let bare = parse_slash_command("/model").unwrap();
+        assert_eq!(
+            bare.kind(),
+            CommandKind::ViewerRead(ViewerRead::Model),
+            "bare /model is the read-only route status"
+        );
+        assert_eq!(bare.label(), "/model");
+        // A model target is a switch: the owning chat's submit path runs it.
+        let targeted = parse_slash_command("/model glm-5").unwrap();
+        assert_eq!(targeted.kind(), CommandKind::Control);
+        assert_eq!(targeted.label(), "/model");
+        // The reset flag is a control too.
+        assert_eq!(
+            parse_slash_command("/model --reset").unwrap().kind(),
+            CommandKind::Control
+        );
+        // A viewer read is admissible from a nonlocal source.
+        assert_eq!(
+            admit_session_command(false, "telegram", &bare).unwrap(),
+            SessionAdmission::ViewerRead
+        );
+    }
 }

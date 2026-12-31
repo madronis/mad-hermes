@@ -105,6 +105,65 @@ function Assert-NotReparsePoint {
     }
 }
 
+# Registry subkey holding the persisted User PATH. A test may retarget it at
+# a scratch key so the real HKCU\Environment\Path is never touched.
+$script:UserPathRegistrySubKey = 'Environment'
+
+# A raw registry write skips the WM_SETTINGCHANGE broadcast that
+# [Environment]::SetEnvironmentVariable sends, so Explorer (and every shell it
+# starts) would keep the old PATH until logoff. Best-effort: Constrained
+# Language Mode refuses Add-Type, and a missed broadcast only delays the PATH.
+function Send-EnvironmentChanged {
+    try {
+        if (-not ('Hermes.EnvBroadcast' -as [type])) {
+            Add-Type -Namespace Hermes -Name EnvBroadcast -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam,
+    uint flags, uint timeout, out UIntPtr result);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][Hermes.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result)
+    }
+    catch {
+        # Best-effort broadcast: never fail the install over it.
+    }
+}
+
+# Adds the install directory to the persisted User PATH. The .NET getter
+# expands %VARS% and its setter always writes REG_SZ, which froze every %VAR%
+# entry in the user's PATH, so the value is read and written raw instead.
+function Set-LauncherUserPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinDir
+    )
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:UserPathRegistrySubKey)
+    try {
+        $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $raw -and $raw -isnot [string]) {
+            Note "your user PATH is not a text value, so it was left alone; add ${BinDir} to it by hand"
+        }
+        else {
+            # Whole entries, compared expanded: a substring test counted
+            # ...\hermes\bin2 as already present.
+            $want = $BinDir.TrimEnd('\')
+            $present = @("$raw" -split ';' | Where-Object {
+                $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $want
+            }).Count -gt 0
+            if (-not $present) {
+                $kind = if ($null -eq $raw) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { $key.GetValueKind('Path') }
+                # No trailing ';' on an empty PATH: an empty element means the cwd to Git Bash/MSYS.
+                $key.SetValue('Path', $(if ($raw) { "${BinDir};$raw" } else { $BinDir }), $kind)
+                Send-EnvironmentChanged
+                Note "added ${BinDir} to your user PATH (new shells pick it up)"
+            }
+        }
+    }
+    finally {
+        $key.Close()
+    }
+}
+
 # --- TLS 1.2 or later ------------------------------------------------------------
 
 # Pin the process-wide protocol set instead of OR-ing into whatever the host
@@ -490,6 +549,10 @@ https://github.com/sigstore/cosign/releases or pass
     if ($hasShare) {
         Note "installed bundled share/hermes assets to ${hermesShare}"
     }
+    # Persist the install directory on the User PATH so new shells resolve
+    # `hermes` without the full path. A raw write keeps %VARS% entries the
+    # .NET setter would have expanded and frozen.
+    Set-LauncherUserPath -BinDir $Dest
 
     Note "verify with: ${targetPath} --version"
 }

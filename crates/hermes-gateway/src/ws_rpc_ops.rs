@@ -935,6 +935,7 @@ async fn execute_slash_read(
     state: &Arc<RuntimeState>,
     metadata: &SessionMetadata,
     workspace: &Path,
+    args: &str,
 ) -> Result<Value, crate::session_commands::RpcRefusal> {
     use crate::session_commands::ViewerRead;
 
@@ -958,7 +959,7 @@ async fn execute_slash_read(
         }
         ViewerRead::Help => {
             output["text"] = json!(
-                "Viewer reads: /status, /context, /usage, /help, /version, /whoami, /profile, /skills"
+                "Viewer reads: /status, /context, /usage, /model, /help, /version, /whoami, /profile, /skills"
             );
         }
         ViewerRead::Version => {
@@ -976,6 +977,21 @@ async fn execute_slash_read(
                         crate::session_commands::RpcRefusal::from(internal_error(&error))
                     })?;
             output["skills"] = json!(skills);
+        }
+        ViewerRead::Model => {
+            let config = state.agent.hermes_config();
+            let raw_config = state
+                .agent
+                .hermes_home()
+                .and_then(|home| crate::model_route::raw_config_json(Some(home)));
+            let status = crate::session_commands::model_route_status(
+                &state.store,
+                &metadata.id,
+                args,
+                config,
+                raw_config.as_ref(),
+            )?;
+            output["model_route"] = status;
         }
     }
     Ok(json!({
@@ -1043,7 +1059,14 @@ pub(crate) async fn handle_slash_exec(
         .map_err(crate::session_commands::RpcRefusal::from)?;
         match command.kind() {
             crate::session_commands::CommandKind::ViewerRead(read) => {
-                execute_slash_read(read, state, &metadata, &workspace).await
+                execute_slash_read(
+                    read,
+                    state,
+                    &metadata,
+                    &workspace,
+                    crate::session_commands::slash_command_arguments(input),
+                )
+                .await
             }
             crate::session_commands::CommandKind::WorkspaceDiff
                 if admission == crate::session_commands::SessionAdmission::Local =>
@@ -2295,6 +2318,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["completed"], true);
+    }
+
+    #[tokio::test]
+    async fn bare_model_executes_as_a_read_only_route_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = mcp_test_state(directory.path());
+        let metadata = SessionMetadata {
+            id: SessionId("bare-model-read".to_owned()),
+            title: "Chat".to_owned(),
+            platform: "telegram".to_owned(),
+            provider: "custom:typed".to_owned(),
+            model: "typed-model".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
+        };
+        state.store.create_session(&metadata).unwrap();
+        state
+            .store
+            .set_session_metadata_value(
+                &metadata.id,
+                &json!({
+                    "_context_route": {
+                        "model": "typed-model",
+                        "provider": "custom:typed",
+                        "base_url": "https://typed.example/v1",
+                        "context_length": 128_000
+                    }
+                }),
+            )
+            .unwrap();
+        let output = execute_slash_read(
+            crate::session_commands::ViewerRead::Model,
+            &state,
+            &metadata,
+            Path::new("/"),
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(output["command"], "model");
+        assert_eq!(output["read_only"], true);
+        assert_eq!(output["output"]["model_route"]["model"], "typed-model");
+        assert_eq!(
+            output["output"]["model_route"]["base_url"],
+            "https://typed.example/v1"
+        );
+        assert_eq!(output["output"]["model_route"]["context_max"], 128_000);
     }
 
     #[test]

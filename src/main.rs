@@ -317,8 +317,8 @@ pub(crate) enum ImportCommand {
 /// Subcommands of `hermes migrate`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum MigrateCommand {
-    /// Diagnose and (with `--apply`) rewrite references to xAI models
-    /// retired on May 15, 2026.
+    /// Diagnose and (with `--apply`) rewrite references to retired
+    /// xAI models.
     Xai {
         /// Rewrite the config in place; without this flag the command only
         /// prints the plan.

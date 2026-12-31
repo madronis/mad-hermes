@@ -2,9 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,8 +27,9 @@ use hermes_core::{
     ThemeName, ToolsetsConfig, normalize_language,
 };
 use hermes_cron::{
-    FailedTurn, FailureReason, JobDispatchResult, JobExecutor, JobFuture, TurnFailure,
-    render_stored_cron_job_prompt,
+    CronAgentStreams, CronDisplayConfig, CronSessionEventHost, CronSessionEventWire,
+    CronSessionExecution, FailedTurn, FailureReason, JobDispatchResult, JobExecutor, JobFuture,
+    SessionEventAuthority, TurnFailure, render_stored_cron_job_prompt, wire_cron_session_events,
 };
 use hermes_ecosystem::KanbanTool;
 use hermes_ecosystem::oauth::{
@@ -36,6 +38,9 @@ use hermes_ecosystem::oauth::{
 };
 use hermes_media::{ImageGenerationTool, SpeakTool, TranscribeTool, VideoGenerationTool};
 use hermes_providers::failure::names_http_status;
+use hermes_providers::types::{
+    ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderCompletion,
+};
 use hermes_providers::{AuxiliaryTask, ProviderFailureClass, ProviderRouter};
 use hermes_sandbox::{
     CodeExecutionKernel, CodeExecutionTool, DaytonaConfig, DaytonaTerminal, KernelLimits,
@@ -96,6 +101,106 @@ const MAX_TUI_HISTORY_MESSAGES: usize = 10_000;
 
 /// Maximum serialized message bytes loaded when restoring the interactive transcript.
 const MAX_TUI_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
+tokio::task_local! {
+    pub(crate) static TURN_REASONING_EFFORT: Option<String>;
+}
+
+/// Run one agent turn with its session-scoped reasoning override installed.
+pub(crate) async fn scope_turn_reasoning_effort<F>(effort: Option<String>, turn: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TURN_REASONING_EFFORT.scope(effort, turn).await
+}
+
+/// Translate one canonical reasoning selection to the provider wire value.
+pub(crate) fn canonical_reasoning_wire_effort(effort: &str) -> Option<&'static str> {
+    match effort {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        _ => None,
+    }
+}
+
+/// Applies the current turn's session reasoning pick without changing the
+/// wrapped provider's route, cancellation, or response-metadata behavior.
+pub(crate) struct SessionReasoningProvider {
+    inner: Arc<dyn LlmProvider>,
+}
+
+impl SessionReasoningProvider {
+    pub(crate) fn new(inner: Arc<dyn LlmProvider>) -> Self {
+        Self { inner }
+    }
+
+    fn request(request: &ChatRequest) -> ChatRequest {
+        let mut request = request.clone();
+        let Ok(Some(effort)) = TURN_REASONING_EFFORT.try_with(Clone::clone) else {
+            return request;
+        };
+        request.reasoning_effort = canonical_reasoning_wire_effort(&effort).map(str::to_owned);
+        request
+    }
+}
+
+#[async_trait]
+impl LlmProvider for SessionReasoningProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn complete(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ChatResponse> {
+        self.inner
+            .complete(&Self::request(request), stream_tx)
+            .await
+    }
+
+    async fn complete_with_cancellation(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> HermesResult<ChatResponse> {
+        self.inner
+            .complete_with_cancellation(&Self::request(request), stream_tx, cancel)
+            .await
+    }
+
+    async fn complete_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.inner
+            .complete_metadata(&Self::request(request), stream_tx)
+            .await
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        request: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.inner
+            .complete_with_cancellation_metadata(&Self::request(request), stream_tx, cancel)
+            .await
+    }
+
+    fn reports_rejected_models(&self) -> bool {
+        self.inner.reports_rejected_models()
+    }
+}
 
 /// Resolve an optional directory override from a raw environment value.
 ///
@@ -388,7 +493,8 @@ impl Environment {
         let skills = self.skills();
         let provider_router = provider_router_from_config(&config, self.secrets.as_ref())?;
         let context_window = provider_router.catalog().context_window_for(&config.model);
-        let provider = provider_router.primary();
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(SessionReasoningProvider::new(provider_router.primary()));
         let terminal =
             build_terminal_backend(&config, self.secrets.as_ref(), workspace_root.clone())?;
         let background = Arc::new(
@@ -966,10 +1072,21 @@ fn build_native_tooling_with_vision(
     // One shared playback record: the `speak` tool and the runtime voice
     // session read exactly what the voice playback pipeline played.
     let playback_history = hermes_media::PlaybackHistory::default();
-    registry.register(Arc::new(
-        SpeakTool::new().with_playback_history(playback_history.clone()),
+    // One voice session behind both speech tools, feeding that same record:
+    // a multi-sentence Edge reply is synthesized through it, and a `transcribe`
+    // voice note is committed to it. It listens continuously, because nothing
+    // holds a push-to-talk control for a recording the user already chose to
+    // send.
+    let voice_controller = Arc::new(std::sync::Mutex::new(
+        hermes_media::VoiceModeController::new(hermes_media::VoiceMode::Continuous)
+            .with_playback_history(playback_history.clone()),
     ));
-    registry.register(Arc::new(TranscribeTool::new()));
+    registry.register(Arc::new(
+        SpeakTool::new().with_voice_controller(Arc::clone(&voice_controller)),
+    ));
+    registry.register(Arc::new(
+        TranscribeTool::new().with_voice_controller(voice_controller),
+    ));
     registry.register(Arc::new(ImageGenerationTool::new()));
     registry.register(Arc::new(VideoGenerationTool::new()));
     registry.register(Arc::new(
@@ -3244,6 +3361,41 @@ fn load_tui_messages_bounded(
     Ok(page.messages)
 }
 
+/// List persisted chats and enabled cron jobs that have not fired into one yet.
+fn tui_session_list(
+    store: &StateStore,
+    active: &SessionMetadata,
+    secrets: &SecretScope,
+) -> HermesResult<Vec<SessionMetadata>> {
+    let mut sessions = store.list_sessions(100, 0)?;
+    for job in store
+        .list_cron_jobs()?
+        .into_iter()
+        .filter(|job| job.enabled)
+    {
+        let id = SessionId(format!("cron-job-{}", job.id));
+        if sessions.iter().any(|session| session.id == id) {
+            continue;
+        }
+        let timestamp = job.last_run_at.unwrap_or(job.created_at);
+        sessions.push(SessionMetadata {
+            id,
+            title: secrets.redact(&job.name),
+            platform: "cron".to_owned(),
+            provider: active.provider.clone(),
+            model: active.model.clone(),
+            cwd: active.cwd.clone(),
+            parent_session_id: None,
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: job.created_at,
+            updated_at: timestamp,
+            turn_started_at: None,
+        });
+    }
+    Ok(sessions)
+}
+
 /// Project persisted messages into the TUI's initial application state.
 pub(crate) fn initial_tui_state(
     home: &HermesHome,
@@ -3267,7 +3419,8 @@ pub(crate) fn initial_tui_state(
     state.set_session_title_with_secrets(&session.title, Some(secrets));
     state.usage = session.usage;
     state.show_thinking = config.display.show_thinking;
-    state.sessions = store.list_sessions(100, 0)?;
+    state.reasoning_effort.clone_from(&config.reasoning_effort);
+    state.sessions = tui_session_list(store, session, secrets)?;
 
     for message in load_tui_messages_bounded(
         store,
@@ -3356,11 +3509,444 @@ fn attach_tui_i18n_catalog(
     }
 }
 
+/// One frame published by an active gateway-owned scheduled execution.
+#[derive(Clone, Debug)]
+pub(crate) enum GatewayCronSessionFrame {
+    /// Structured agent progress forwarded through the cron event wire.
+    Execution {
+        sequence: u64,
+        generation: i64,
+        kind: hermes_cron::SessionEventKind,
+        payload: serde_json::Value,
+    },
+    /// A non-fatal status notice from the same execution generation.
+    Status {
+        sequence: u64,
+        generation: i64,
+        level: String,
+        message: String,
+    },
+}
+
+impl GatewayCronSessionFrame {
+    pub(crate) const fn sequence(&self) -> u64 {
+        match self {
+            Self::Execution { sequence, .. } | Self::Status { sequence, .. } => *sequence,
+        }
+    }
+}
+
+/// Live state, bounded replay, and the broadcast channel of one scheduled session.
+struct GatewayCronSessionState {
+    executing_generation: Option<i64>,
+    terminal_published: bool,
+    live: Arc<hermes_cron::LiveCronSession>,
+    frames: tokio::sync::broadcast::Sender<GatewayCronSessionFrame>,
+    replay: VecDeque<GatewayCronSessionFrame>,
+    next_sequence: u64,
+    latest_status: Option<(i64, String, String)>,
+}
+
+impl GatewayCronSessionState {
+    fn new() -> Self {
+        let (frames, _) = tokio::sync::broadcast::channel(256);
+        Self {
+            executing_generation: None,
+            terminal_published: false,
+            live: Arc::new(hermes_cron::LiveCronSession::default()),
+            frames,
+            replay: VecDeque::new(),
+            next_sequence: 0,
+            latest_status: None,
+        }
+    }
+
+    fn take_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        sequence
+    }
+
+    fn publish(&mut self, frame: GatewayCronSessionFrame) {
+        self.replay.push_back(frame.clone());
+        while self.replay.len() > GatewayCronSessionAuthority::MAX_REPLAY_FRAMES {
+            let _ = self.replay.pop_front();
+        }
+        let _ = self.frames.send(frame);
+    }
+}
+
+static SHARED_GATEWAY_CRON_SESSION_AUTHORITY: std::sync::OnceLock<
+    Arc<GatewayCronSessionAuthority>,
+> = std::sync::OnceLock::new();
+
+/// The process-wide authority shared by the gateway scheduler and TUI viewers.
+pub(crate) fn shared_gateway_cron_session_authority() -> Arc<GatewayCronSessionAuthority> {
+    Arc::clone(
+        SHARED_GATEWAY_CRON_SESSION_AUTHORITY
+            .get_or_init(|| Arc::new(GatewayCronSessionAuthority::new())),
+    )
+}
+
+/// An attached viewer, its replay snapshot, and its overlapping live stream.
+pub(crate) struct GatewayCronSessionViewer {
+    pub(crate) replay: Vec<GatewayCronSessionFrame>,
+    pub(crate) frames: tokio::sync::broadcast::Receiver<GatewayCronSessionFrame>,
+    pub(crate) generation: Option<i64>,
+}
+
+/// Production authority for gateway-owned scheduled sessions and their claims.
+#[derive(Default)]
+pub(crate) struct GatewayCronSessionAuthority {
+    sessions: Mutex<BTreeMap<String, GatewayCronSessionState>>,
+}
+
+impl GatewayCronSessionAuthority {
+    const MAX_SESSIONS: usize = 64;
+    const MAX_REPLAY_FRAMES: usize = 256;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach one counted viewer before or during a scheduled execution.
+    pub(crate) fn open_viewer(&self, session_id: &str) -> Option<GatewayCronSessionViewer> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = Self::state_for(&mut sessions, session_id)?;
+        let frames = state.frames.subscribe();
+        let replay = state.replay.iter().cloned().collect();
+        let generation = state.executing_generation;
+        state.live.viewer_joined();
+        Some(GatewayCronSessionViewer {
+            replay,
+            frames,
+            generation,
+        })
+    }
+
+    fn state_for<'a>(
+        sessions: &'a mut BTreeMap<String, GatewayCronSessionState>,
+        session_id: &str,
+    ) -> Option<&'a mut GatewayCronSessionState> {
+        if !sessions.contains_key(session_id) && sessions.len() >= Self::MAX_SESSIONS {
+            return None;
+        }
+        Some(
+            sessions
+                .entry(session_id.to_owned())
+                .or_insert_with(GatewayCronSessionState::new),
+        )
+    }
+
+    /// Register a session for viewer attachment before or during a claim.
+    pub(crate) fn register(&self, session_id: &str) -> Option<Arc<hermes_cron::LiveCronSession>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::state_for(&mut sessions, session_id).map(|state| Arc::clone(&state.live))
+    }
+
+    /// Claim a strictly newer execution generation and return its live session.
+    fn claim(
+        &self,
+        session_id: &str,
+        generation: i64,
+    ) -> Option<Arc<hermes_cron::LiveCronSession>> {
+        let live = self.register(session_id)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = sessions.get_mut(session_id)?;
+        if state.live.subscriber_count() == 0
+            || state
+                .executing_generation
+                .is_some_and(|current| current >= generation)
+        {
+            return None;
+        }
+        state.executing_generation = Some(generation);
+        state.terminal_published = false;
+        state.replay.clear();
+        state.latest_status = None;
+        Some(live)
+    }
+
+    /// Release exactly the claim that finished, leaving newer claims untouched.
+    fn finish(&self, session_id: &str, generation: i64) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions
+            .get(session_id)
+            .and_then(|state| state.executing_generation)
+            == Some(generation)
+        {
+            let keep_viewer = sessions
+                .get(session_id)
+                .is_some_and(|state| state.live.subscriber_count() > 0);
+            if keep_viewer {
+                if let Some(state) = sessions.get_mut(session_id) {
+                    if !state.terminal_published {
+                        let sequence = state.take_sequence();
+                        state.terminal_published = true;
+                        state.publish(GatewayCronSessionFrame::Execution {
+                            sequence,
+                            generation,
+                            kind: hermes_cron::SessionEventKind::MessageInterim,
+                            payload: serde_json::json!({
+                                "text": "",
+                                "already_streamed": true,
+                            }),
+                        });
+                    }
+                    state.executing_generation = None;
+                    state.replay.clear();
+                    state.latest_status = None;
+                }
+            } else {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    pub(crate) fn replay_after(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> (Vec<GatewayCronSessionFrame>, bool) {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = sessions.get(session_id) else {
+            return (Vec::new(), false);
+        };
+        let replay = state
+            .replay
+            .iter()
+            .filter(|frame| after_sequence.is_none_or(|after| frame.sequence() > after))
+            .cloned()
+            .collect();
+        (replay, state.executing_generation.is_some())
+    }
+
+    /// Detach one viewer and reap the session entry once nobody watches it.
+    ///
+    /// The TUI's `CronViewerSubscription` calls this on drop
+    /// instead of a bare `viewer_left`, so a closed viewer both decrements the
+    /// live count and removes the authority's map entry when no viewer remains
+    /// and nothing is executing. Without the reaping, the bounded session map
+    /// would keep every watched session until process exit.
+    pub(crate) fn close_viewer(&self, session_id: &str) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = sessions.get(session_id) else {
+            return;
+        };
+        state.live.viewer_left();
+        if state.live.subscriber_count() == 0 && state.executing_generation.is_none() {
+            sessions.remove(session_id);
+        }
+    }
+
+    /// Subscribe to one currently executing generation's frames.
+    #[cfg(test)]
+    pub(crate) fn subscribe(
+        &self,
+        session_id: &str,
+        generation: i64,
+    ) -> Option<tokio::sync::broadcast::Receiver<GatewayCronSessionFrame>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = sessions.get(session_id)?;
+        (state.executing_generation == Some(generation)).then(|| state.frames.subscribe())
+    }
+
+    /// The newest status notice published by one active execution generation.
+    pub(crate) fn latest_status(
+        &self,
+        session_id: &str,
+        generation: i64,
+    ) -> Option<(String, String)> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = sessions.get(session_id)?;
+        let (status_generation, level, message) = state.latest_status.as_ref()?;
+        (*status_generation == generation).then(|| (level.clone(), message.clone()))
+    }
+
+    /// Forward a status notice only while its execution generation is current.
+    fn publish_status(&self, session_id: &str, generation: i64, level: &str, message: &str) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = sessions.get_mut(session_id) else {
+            return;
+        };
+        if state.executing_generation != Some(generation) {
+            return;
+        }
+        state.latest_status = Some((generation, level.to_owned(), message.to_owned()));
+        let sequence = state.take_sequence();
+        state.publish(GatewayCronSessionFrame::Status {
+            sequence,
+            generation,
+            level: level.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+}
+
+impl SessionEventAuthority for GatewayCronSessionAuthority {
+    fn executing_generation(&self, session_id: &str) -> Option<i64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .and_then(|state| state.executing_generation)
+    }
+
+    fn live_session(&self, session_id: &str) -> Option<Arc<hermes_cron::LiveCronSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .map(|state| Arc::clone(&state.live))
+    }
+
+    fn publish_execution(
+        &self,
+        session_id: &str,
+        generation: i64,
+        kind: hermes_cron::SessionEventKind,
+        payload: serde_json::Value,
+    ) -> HermesResult<()> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = sessions.get_mut(session_id) else {
+            return Ok(());
+        };
+        if state.executing_generation == Some(generation) {
+            if matches!(
+                kind,
+                hermes_cron::SessionEventKind::MessageInterim
+                    | hermes_cron::SessionEventKind::TurnFailed
+            ) {
+                state.terminal_published = true;
+            }
+            let sequence = state.take_sequence();
+            state.publish(GatewayCronSessionFrame::Execution {
+                sequence,
+                generation,
+                kind,
+                payload,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A claimed session consumed by exactly one attended scheduled execution.
+///
+/// The claim carries its own [`ScheduledAgentStreams`] slot so two concurrent
+/// attended runs never share one wire: each run forwards its agent events into
+/// the session its viewers actually watch.
+struct ClaimedCronSession {
+    id: SessionId,
+    generation: i64,
+    streams: Arc<ScheduledAgentStreams>,
+    authority: Option<Arc<GatewayCronSessionAuthority>>,
+}
+
+impl Drop for ClaimedCronSession {
+    fn drop(&mut self) {
+        if let Some(authority) = self.authority.as_ref() {
+            authority.finish(self.id.as_str(), self.generation);
+        }
+    }
+}
+
 /// Scheduled-job executor that runs prompts through a dedicated
 /// non-interactive agent configured with [`DenyAllApprovalHandler`].
+///
+/// The executor is also its run's [`CronSessionEventHost`]: when the process
+/// carries an active session authority, a claimed run's live progress is wired
+/// onto the scheduled agent and the turn executes in the claimed session, so
+/// what the authority's viewers watch is the run itself. Manual runs have no
+/// owning execution and wire nothing.
 pub(crate) struct AgentJobExecutor {
     agent: Arc<AIAgent>,
     store: Arc<StateStore>,
+    /// The live session authority active in this process, when one exists.
+    /// A run without one is a run nobody can open, and stays untouched.
+    session_authority: Option<Arc<dyn SessionEventAuthority>>,
+    /// The concrete production authority, which also owns claim registration.
+    gateway_session_authority: Option<Arc<GatewayCronSessionAuthority>>,
+    /// The session each claimed run publishes into, resolved by the authority
+    /// at wire time and consumed by that job's next execution.
+    claimed_sessions: Mutex<BTreeMap<String, ClaimedCronSession>>,
+    /// The reasoning display default the run publishes under.
+    display: CronDisplayConfig,
+}
+
+/// Maximum claimed-run sessions stashed between wiring and execution.
+const MAX_CLAIMED_SESSIONS: usize = 64;
+
+/// The scheduled agent's live-progress callback slots.
+///
+/// A claimed run reads its installed wire while `run_turn` executes and
+/// forwards the agent's live events through it. Each claim owns one slot for
+/// the lifetime of its run, so a viewer joining partway through a run can
+/// still attach and concurrent runs never overwrite each other's wire.
+struct ScheduledAgentStreams {
+    wire: Mutex<Option<Arc<CronSessionEventWire>>>,
+}
+
+impl ScheduledAgentStreams {
+    fn new() -> Self {
+        Self {
+            wire: Mutex::new(None),
+        }
+    }
+
+    /// The live-progress callbacks currently attached, if any.
+    fn session_wire(&self) -> Option<Arc<CronSessionEventWire>> {
+        self.wire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl CronAgentStreams for ScheduledAgentStreams {
+    fn set_session_wire(&self, wire: Option<Arc<CronSessionEventWire>>) {
+        *self
+            .wire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wire;
+    }
+
+    fn session_wire(&self) -> Option<Arc<CronSessionEventWire>> {
+        self.wire
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl AgentJobExecutor {
@@ -3370,7 +3956,114 @@ impl AgentJobExecutor {
         Self {
             agent,
             store: Arc::clone(&runtime.store),
+            session_authority: None,
+            gateway_session_authority: None,
+            claimed_sessions: Mutex::new(BTreeMap::new()),
+            display: CronDisplayConfig {
+                show_reasoning: Some(runtime.config.display.show_thinking),
+            },
         }
+    }
+
+    /// Attach the production gateway authority and its claim lifecycle.
+    pub(crate) fn with_session_authority(
+        mut self,
+        authority: Arc<GatewayCronSessionAuthority>,
+    ) -> Self {
+        self.session_authority = Some(Arc::clone(&authority) as Arc<dyn SessionEventAuthority>);
+        self.gateway_session_authority = Some(authority);
+        self
+    }
+
+    /// Attach an alternate authority for executor integration tests.
+    #[cfg(test)]
+    fn with_test_session_authority(mut self, authority: Arc<dyn SessionEventAuthority>) -> Self {
+        self.session_authority = Some(authority);
+        self
+    }
+
+    /// The attended per-job session a claimed run may publish into.
+    fn claimed_run_session(&self, job: &CronJobRecord) -> Option<SessionId> {
+        let session_id = SessionId(format!("cron-job-{}", job.id));
+        validate_session_id(session_id.as_str()).ok()?;
+        let authority = self.session_authority.as_ref()?;
+        authority
+            .live_session(session_id.as_str())
+            .filter(|live| live.subscriber_count() > 0)
+            .map(|_| session_id)
+    }
+
+    /// Remove a stashed claim so it cannot leak into another dispatch mode.
+    fn take_claimed_session(&self, job_id: &str) -> Option<ClaimedCronSession> {
+        self.claimed_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id)
+    }
+
+    /// Consume only the attended claim owned by the current scheduled generation.
+    ///
+    /// Every stashed claim was wired for an attended run, so the only guard
+    /// left is the generation: a claim must be consumed by exactly the
+    /// dispatch that created it.
+    fn take_scheduled_claimed_session(&self, job_id: &str) -> Option<ClaimedCronSession> {
+        let claimed = self.take_claimed_session(job_id)?;
+        let current = self
+            .session_authority
+            .as_ref()
+            .and_then(|authority| authority.executing_generation(claimed.id.as_str()));
+        (current == Some(claimed.generation)).then_some(claimed)
+    }
+}
+
+impl CronSessionEventHost for AgentJobExecutor {
+    fn wire_claimed_run(&self, job: &CronJobRecord, generation: i64) {
+        // A previous unconsumed claim must never satisfy this newer dispatch.
+        drop(self.take_claimed_session(&job.id));
+        // Nobody watching means no claim, no wire, and no per-fire transcript reuse.
+        let Some(session_id) = self.claimed_run_session(job) else {
+            return;
+        };
+        if let Some(authority) = self.gateway_session_authority.as_ref()
+            && authority.claim(session_id.as_str(), generation).is_none()
+        {
+            return;
+        }
+        let Some(authority) = self.session_authority.as_ref() else {
+            return;
+        };
+        // One fresh wire slot per claim: two concurrent attended runs each
+        // publish into the session their own viewers watch and can never
+        // overwrite each other's `CronSessionEventWire`.
+        let streams = Arc::new(ScheduledAgentStreams::new());
+        let execution = CronSessionExecution {
+            authority: Arc::clone(authority),
+            session_id: session_id.to_string(),
+            job_id: job.id.clone(),
+            fire_id: format!("fire-{generation}"),
+        };
+        wire_cron_session_events(
+            &(Arc::clone(&streams) as Arc<dyn CronAgentStreams>),
+            &execution,
+            self.display,
+        );
+        // The attended run executes where its viewers are watching.
+        let mut claimed = self
+            .claimed_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !claimed.contains_key(&job.id) && claimed.len() >= MAX_CLAIMED_SESSIONS {
+            claimed.clear();
+        }
+        claimed.insert(
+            job.id.clone(),
+            ClaimedCronSession {
+                id: session_id,
+                generation,
+                streams,
+                authority: self.gateway_session_authority.clone(),
+            },
+        );
     }
 }
 
@@ -3657,10 +4350,104 @@ fn failed_turn_for(
     })
 }
 
+/// Forwards one claimed turn's agent events to its installed session wire.
+struct CronTurnEventForwarder<'a> {
+    streams: &'a ScheduledAgentStreams,
+    authority: Option<&'a GatewayCronSessionAuthority>,
+    session_id: &'a SessionId,
+    generation: i64,
+    streamed: bool,
+    tool_arguments: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'a> CronTurnEventForwarder<'a> {
+    fn new(claimed: &'a ClaimedCronSession) -> Self {
+        Self {
+            streams: claimed.streams.as_ref(),
+            authority: claimed.authority.as_deref(),
+            session_id: &claimed.id,
+            generation: claimed.generation,
+            streamed: false,
+            tool_arguments: BTreeMap::new(),
+        }
+    }
+
+    fn forward(&mut self, event: AgentEvent) {
+        if let AgentEvent::Status { level, message } = &event {
+            if let Some(authority) = self.authority {
+                authority.publish_status(self.session_id.as_str(), self.generation, level, message);
+            }
+            return;
+        }
+        let Some(wire) = self.streams.session_wire() else {
+            return;
+        };
+        match event {
+            AgentEvent::TextDelta { delta } => {
+                self.streamed = true;
+                wire.stream_delta(Some(&delta));
+            }
+            AgentEvent::ReasoningDelta { delta } => wire.reasoning_delta(&delta),
+            AgentEvent::ReplySegmentSealed { .. } => {
+                wire.stream_delta(None);
+                self.streamed = false;
+            }
+            AgentEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+            } => {
+                let arguments = serde_json::json!({ "summary": summary });
+                wire.tool_start(&call_id, &name, &arguments);
+                self.tool_arguments.insert(call_id, arguments);
+            }
+            AgentEvent::ToolCompleted {
+                call_id,
+                name,
+                ok,
+                preview,
+                ..
+            } => {
+                let arguments = self
+                    .tool_arguments
+                    .remove(&call_id)
+                    .unwrap_or(serde_json::Value::Null);
+                let result = if ok {
+                    preview
+                } else {
+                    format!("failed: {preview}")
+                };
+                wire.tool_complete(&call_id, &name, &arguments, &result, ok);
+            }
+            AgentEvent::TurnCompleted { final_response, .. } => {
+                wire.interim_assistant(&final_response, self.streamed);
+                wire.stream_delta(None);
+            }
+            AgentEvent::TurnFailed { error, .. } => wire.turn_failed(&error),
+            AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinishing
+            | AgentEvent::ContextCompressed { .. }
+            | AgentEvent::SubagentUpdated { .. }
+            | AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::SessionSwitched { .. }
+            | AgentEvent::Status { .. } => {}
+        }
+    }
+}
+
 impl JobExecutor for AgentJobExecutor {
     fn execute(&self, job: CronJobRecord) -> JobFuture<'_> {
+        // Manual dispatch has no owning generation. Discard a scheduled claim
+        // whose future was dropped before polling rather than leaking it here.
+        drop(self.take_claimed_session(&job.id));
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         self.execute_with_cancel(job, cancel_rx)
+    }
+
+    fn session_event_host(&self) -> Option<&dyn CronSessionEventHost> {
+        // The executor is its own host: a scheduler built with this executor
+        // alone wires its claimed runs through it.
+        Some(self)
     }
 
     fn execute_with_cancel(
@@ -3671,7 +4458,13 @@ impl JobExecutor for AgentJobExecutor {
         let agent = Arc::clone(&self.agent);
         let store = Arc::clone(&self.store);
         Box::pin(async move {
-            let session_id = cron_run_session_id(&job.id)?;
+            // Keep the claim guard alive through the final event drain so every
+            // frame is checked against the generation that produced it.
+            let claimed_session = self.take_scheduled_claimed_session(&job.id);
+            let session_id = match claimed_session.as_ref() {
+                Some(claimed) => claimed.id.clone(),
+                None => cron_run_session_id(&job.id)?,
+            };
             let session = ensure_session(
                 &agent,
                 &store,
@@ -3692,7 +4485,27 @@ impl JobExecutor for AgentJobExecutor {
                 render_stored_cron_job_prompt(&[], &job.prompt, false).map_err(|error| {
                     HermesError::Validation(format!("cron job prompt refused: {error}"))
                 })?;
-            let outcome = agent.run_turn(&session.id, &prompt, cancel_rx).await;
+            let outcome = if let Some(claimed) = claimed_session.as_ref() {
+                // Subscribe before constructing or polling the turn future: no
+                // event can slip between the first model request and the wire.
+                let mut events = agent.subscribe_session(session.id.clone());
+                let mut forwarder = CronTurnEventForwarder::new(claimed);
+                let run = agent.run_turn(&session.id, &prompt, cancel_rx);
+                tokio::pin!(run);
+                loop {
+                    tokio::select! {
+                        outcome = &mut run => {
+                            while let Ok(event) = events.try_recv() {
+                                forwarder.forward(event);
+                            }
+                            break outcome;
+                        }
+                        Some(event) = events.recv() => forwarder.forward(event),
+                    }
+                }
+            } else {
+                agent.run_turn(&session.id, &prompt, cancel_rx).await
+            };
             Ok(match outcome {
                 Ok(outcome) => JobDispatchResult {
                     ok: true,
@@ -3948,8 +4761,8 @@ fn validate_session_id(id: &str) -> HermesResult<()> {
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use hermes_browser::{CdpTransport, DesktopBackend, MouseButton};
@@ -3957,7 +4770,7 @@ mod tests {
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
         SecretScope, SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, ToolsetsConfig,
     };
-    use hermes_cron::JobExecutor;
+    use hermes_cron::{CronSessionEventHost, JobExecutor, SessionEventAuthority};
     use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
     use hermes_storage::{CronJobRecord, StateStore};
     use hermes_terminal::LocalTerminal;
@@ -5971,7 +6784,7 @@ mod tests {
             assert!(!error.contains("user:pass"), "{oauth}: {error}");
             assert!(!error.contains("client.example.com"), "{oauth}: {error}");
             assert!(!config.mcp_servers.contains_key("docs"), "{oauth}");
-            assert!(secrets.keys().is_empty(), "{oauth}");
+            assert_eq!(secrets.keys().len(), 0, "{oauth}");
         }
 
         let raw = r#"{"docs":{"transport":"http","url":"https://mcp.example.invalid/mcp","oauth":"oauth"}}"#;
@@ -5988,6 +6801,48 @@ mod tests {
         assert!(super::merge_mcp_servers_json_with_oauth(&mut config, &mut secrets, raw).is_err());
         assert!(!config.mcp_servers.contains_key("docs"));
         assert_eq!(secrets.keys(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn tui_sessions_include_enabled_watched_jobs_without_duplicates() {
+        let store = StateStore::open_in_memory().unwrap();
+        let active = test_session_metadata("active");
+        store.create_session(&active).unwrap();
+        let secret = "opaque-cron-title-secret";
+        let mut enabled = scheduled_job();
+        enabled.name = format!("Scheduled report {secret}");
+        let mut disabled = enabled.clone();
+        disabled.id = "disabled-job".to_owned();
+        disabled.enabled = false;
+        store.upsert_cron_job(&enabled).unwrap();
+        store.upsert_cron_job(&disabled).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CRON_TITLE_TEST_TOKEN", secret).unwrap();
+
+        let sessions = super::tui_session_list(&store, &active, &secrets).unwrap();
+        let watched_id = SessionId(format!("cron-job-{}", enabled.id));
+        let watched = sessions
+            .iter()
+            .find(|session| session.id == watched_id)
+            .expect("enabled watched job");
+        assert_eq!(watched.title, "Scheduled report [REDACTED]");
+        assert!(!watched.title.contains(secret));
+        assert_eq!(watched.message_count, 0);
+        assert_eq!(watched.provider, active.provider);
+        let disabled_id = SessionId(format!("cron-job-{}", disabled.id));
+        assert!(!sessions.iter().any(|session| session.id == disabled_id));
+
+        store
+            .create_session(&test_session_metadata(watched_id.as_str()))
+            .unwrap();
+        assert_eq!(
+            super::tui_session_list(&store, &active, &secrets)
+                .unwrap()
+                .iter()
+                .filter(|session| session.id == watched_id)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -6241,9 +7096,163 @@ mod tests {
         }
     }
 
+    /// A real tool invocation used by the live cron forwarding test.
+    struct CronProbeTool;
+
+    #[async_trait]
+    impl super::Tool for CronProbeTool {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "cron_probe"
+        }
+
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn description(&self) -> &str {
+            "Report a completed cron probe."
+        }
+
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn toolset(&self) -> &str {
+            "native"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &super::ToolContext,
+        ) -> HermesResult<super::ToolResult> {
+            Ok(super::ToolResult::ok("probe complete"))
+        }
+    }
+
+    /// Streams reasoning and text, invoking the probe before holding its final
+    /// response open so the test can observe frames during `execute_with_cancel`.
+    struct LiveCronProvider {
+        calls: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for LiveCronProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "live-cron"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                let response = ChatResponse {
+                    message: Message::assistant(
+                        "",
+                        None,
+                        vec![ToolCall {
+                            id: "probe-call".to_owned(),
+                            name: "cron_probe".to_owned(),
+                            arguments: serde_json::json!({}),
+                        }],
+                    ),
+                    usage: TokenUsage::default(),
+                    finish_reason: "tool_calls".to_owned(),
+                    model: "live-cron".to_owned(),
+                };
+                if let Some(tx) = stream_tx {
+                    tx.send(hermes_providers::types::StreamChunk::ReasoningDelta(
+                        "checking the probe".to_owned(),
+                    ))
+                    .await
+                    .unwrap();
+                    tx.send(hermes_providers::types::StreamChunk::Done {
+                        finish_reason: "tool_calls".to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                return Ok(response);
+            }
+            let response = ChatResponse {
+                message: Message::assistant("live answer", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "live-cron".to_owned(),
+            };
+            if let Some(tx) = &stream_tx {
+                tx.send(hermes_providers::types::StreamChunk::TextDelta(
+                    "live answer".to_owned(),
+                ))
+                .await
+                .unwrap();
+            }
+            self.release.notified().await;
+            if let Some(tx) = &stream_tx {
+                tx.send(hermes_providers::types::StreamChunk::Done {
+                    finish_reason: "stop".to_owned(),
+                })
+                .await
+                .unwrap();
+            }
+            Ok(response)
+        }
+    }
+
+    /// Answers `answer-<tag>` for the last `tag-<tag>` marker in the request,
+    /// and holds the first two calls at a shared barrier so two concurrent
+    /// runs genuinely overlap before either reply lands.
+    struct TaggedCronProvider {
+        barrier: Arc<tokio::sync::Barrier>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for TaggedCronProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "tagged-cron"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                self.barrier.wait().await;
+            }
+            let mut tag = "unknown".to_owned();
+            for message in &request.messages {
+                if let Some((_, rest)) = message.content.split_once("tag-")
+                    && let Some(word) = rest.split_whitespace().next()
+                {
+                    tag = word.to_owned();
+                }
+            }
+            Ok(ChatResponse {
+                message: Message::assistant(format!("answer-{tag}"), None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "scripted".to_owned(),
+            })
+        }
+    }
+
     /// The production scheduled-job executor, backed by an agent whose model
     /// answers through `provider`.
     fn cron_executor_with(provider: Arc<dyn LlmProvider>) -> AgentJobExecutor {
+        cron_executor_with_registry(provider, ToolRegistry::new())
+    }
+
+    fn cron_executor_with_registry(
+        provider: Arc<dyn LlmProvider>,
+        registry: ToolRegistry,
+    ) -> AgentJobExecutor {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
         home.ensure_layout().unwrap();
@@ -6259,7 +7268,7 @@ mod tests {
                 home,
             },
             provider,
-            Arc::new(ToolRegistry::new()),
+            Arc::new(registry),
             Arc::clone(&store),
             skills,
             Arc::new(SecretScope::in_memory()),
@@ -6272,7 +7281,26 @@ mod tests {
         AgentJobExecutor {
             agent: Arc::new(agent),
             store,
+            session_authority: None,
+            gateway_session_authority: None,
+            claimed_sessions: Mutex::new(std::collections::BTreeMap::new()),
+            display: super::CronDisplayConfig {
+                show_reasoning: Some(false),
+            },
         }
+    }
+
+    /// The wire installed on `job_id`'s stashed claim, if a claim exists.
+    fn stashed_claim_wire(
+        executor: &AgentJobExecutor,
+        job_id: &str,
+    ) -> Option<Arc<hermes_cron::CronSessionEventWire>> {
+        executor
+            .claimed_sessions
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .and_then(|claimed| claimed.streams.session_wire())
     }
 
     fn scheduled_job() -> CronJobRecord {
@@ -6289,6 +7317,557 @@ mod tests {
             last_status: None,
             created_at: time::OffsetDateTime::now_utc(),
         }
+    }
+
+    /// In-memory session authority: the gateway-shaped double a host resolves
+    /// live sessions through.
+    struct MemoryCronAuthority {
+        executing: Mutex<std::collections::HashMap<String, i64>>,
+        sessions: Mutex<std::collections::HashMap<String, Arc<hermes_cron::LiveCronSession>>>,
+        frames: Mutex<Vec<(i64, hermes_cron::SessionEventKind, serde_json::Value)>>,
+    }
+
+    impl MemoryCronAuthority {
+        fn new() -> Self {
+            Self {
+                executing: Mutex::new(std::collections::HashMap::new()),
+                sessions: Mutex::new(std::collections::HashMap::new()),
+                frames: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn bind(&self, session_id: &str, generation: i64) {
+            self.executing
+                .lock()
+                .unwrap()
+                .insert(session_id.to_owned(), generation);
+        }
+
+        fn admit(&self, session_id: &str) -> Arc<hermes_cron::LiveCronSession> {
+            let live = Arc::new(hermes_cron::LiveCronSession::default());
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.to_owned(), Arc::clone(&live));
+            live
+        }
+
+        fn frames(&self) -> Vec<(i64, hermes_cron::SessionEventKind, serde_json::Value)> {
+            self.frames.lock().unwrap().clone()
+        }
+    }
+
+    impl hermes_cron::SessionEventAuthority for MemoryCronAuthority {
+        fn executing_generation(&self, session_id: &str) -> Option<i64> {
+            self.executing.lock().unwrap().get(session_id).copied()
+        }
+
+        fn live_session(&self, session_id: &str) -> Option<Arc<hermes_cron::LiveCronSession>> {
+            self.sessions.lock().unwrap().get(session_id).cloned()
+        }
+
+        fn publish_execution(
+            &self,
+            session_id: &str,
+            generation: i64,
+            kind: hermes_cron::SessionEventKind,
+            payload: serde_json::Value,
+        ) -> HermesResult<()> {
+            if self.executing_generation(session_id) == Some(generation) {
+                self.frames
+                    .lock()
+                    .unwrap()
+                    .push((generation, kind, payload));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_with_an_active_session_authority_wires_live_progress() {
+        let executor = cron_executor_with(Arc::new(ScriptedCronProvider {
+            replies: vec![ChatResponse {
+                message: Message::assistant("done", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "scripted".to_owned(),
+            }],
+            failure: "HTTP 503: scripted overload".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let authority = Arc::new(MemoryCronAuthority::new());
+        let executor = executor
+            .with_test_session_authority(Arc::clone(&authority) as Arc<dyn SessionEventAuthority>);
+        let job = scheduled_job();
+        let claimed_session = format!("cron-job-{}", job.id);
+        authority.bind(&claimed_session, 7);
+        let live = authority.admit(&claimed_session);
+        live.viewer_joined();
+
+        // The claimed run's wiring attaches the live-progress callbacks to the
+        // scheduled agent the moment its viewer is present.
+        executor.wire_claimed_run(&job, 7);
+        assert!(
+            stashed_claim_wire(&executor, &job.id).is_some(),
+            "a watched claimed run attaches its wire"
+        );
+
+        // The turn itself executes in the claimed session, so everything the
+        // authority's viewers watch is this run's own progress.
+        let result = executor
+            .execute_with_cancel(job, tokio::sync::watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(result.ok);
+        assert!(
+            executor
+                .store
+                .get_session(&SessionId(claimed_session.clone()))
+                .unwrap()
+                .is_some(),
+            "the claimed run publishes into the session it runs in"
+        );
+    }
+
+    #[test]
+    fn gateway_authority_fences_claims_frames_and_status_notices() {
+        let authority = super::GatewayCronSessionAuthority::new();
+        let session_id = "cron-job-scheduled-report";
+        let live = authority.register(session_id).unwrap();
+        live.viewer_joined();
+        assert!(authority.claim(session_id, 7).is_some());
+        let mut frames = authority.subscribe(session_id, 7).unwrap();
+
+        authority
+            .publish_execution(
+                session_id,
+                7,
+                hermes_cron::SessionEventKind::MessageDelta,
+                serde_json::json!({"text": "live"}),
+            )
+            .unwrap();
+        authority.publish_status(session_id, 7, "info", "working");
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            super::GatewayCronSessionFrame::Execution {
+                generation: 7,
+                kind: hermes_cron::SessionEventKind::MessageDelta,
+                ..
+            }
+        ));
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            super::GatewayCronSessionFrame::Status { generation: 7, .. }
+        ));
+        assert_eq!(
+            authority.latest_status(session_id, 7),
+            Some(("info".to_owned(), "working".to_owned()))
+        );
+
+        assert!(authority.claim(session_id, 7).is_none());
+        assert!(authority.claim(session_id, 8).is_some());
+        authority
+            .publish_execution(
+                session_id,
+                7,
+                hermes_cron::SessionEventKind::MessageDelta,
+                serde_json::json!({"text": "stale"}),
+            )
+            .unwrap();
+        authority.publish_status(session_id, 7, "warn", "stale");
+        assert!(frames.try_recv().is_err());
+        assert!(authority.subscribe(session_id, 7).is_none());
+        authority.finish(session_id, 7);
+        assert_eq!(authority.executing_generation(session_id), Some(8));
+        authority.finish(session_id, 8);
+        assert_eq!(authority.executing_generation(session_id), None);
+    }
+
+    #[test]
+    fn a_mid_run_viewer_replays_progress_and_the_full_reply_once() {
+        let authority = super::GatewayCronSessionAuthority::new();
+        let session_id = "cron-job-replay";
+        let first_viewer = authority.open_viewer(session_id).unwrap();
+        assert!(authority.claim(session_id, 7).is_some());
+        authority
+            .publish_execution(
+                session_id,
+                7,
+                hermes_cron::SessionEventKind::MessageDelta,
+                serde_json::json!({"text": "full "}),
+            )
+            .unwrap();
+
+        let mut second_viewer = authority.open_viewer(session_id).unwrap();
+        assert_eq!(second_viewer.replay.len(), 1);
+        assert!(matches!(
+            second_viewer.frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        authority
+            .publish_execution(
+                session_id,
+                7,
+                hermes_cron::SessionEventKind::MessageInterim,
+                serde_json::json!({"text": "full reply", "already_streamed": true}),
+            )
+            .unwrap();
+        let live = second_viewer.frames.try_recv().unwrap();
+        assert!(live.sequence() > second_viewer.replay[0].sequence());
+        assert!(matches!(
+            &live,
+            super::GatewayCronSessionFrame::Execution {
+                kind: hermes_cron::SessionEventKind::MessageInterim,
+                payload,
+                ..
+            } if payload["text"] == "full reply"
+        ));
+        drop(first_viewer);
+        authority.close_viewer(session_id);
+        authority.close_viewer(session_id);
+        authority.finish(session_id, 7);
+    }
+
+    #[test]
+    fn finish_supplies_only_a_missing_terminal_and_replay_after_tracks_sequences() {
+        let authority = super::GatewayCronSessionAuthority::new();
+        let session_id = "cron-job-terminal-fallback";
+        let _viewer = authority.open_viewer(session_id).unwrap();
+        assert!(authority.claim(session_id, 7).is_some());
+        let mut frames = authority.subscribe(session_id, 7).unwrap();
+        authority
+            .publish_execution(
+                session_id,
+                7,
+                hermes_cron::SessionEventKind::MessageDelta,
+                serde_json::json!({"text": "working"}),
+            )
+            .unwrap();
+
+        let (replay, still_executing) = authority.replay_after(session_id, None);
+        assert!(still_executing);
+        assert_eq!(replay.len(), 1);
+        let (later, still_executing) =
+            authority.replay_after(session_id, Some(replay[0].sequence()));
+        assert!(still_executing);
+        assert!(later.is_empty());
+
+        authority.finish(session_id, 7);
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            super::GatewayCronSessionFrame::Execution {
+                kind: hermes_cron::SessionEventKind::MessageDelta,
+                ..
+            }
+        ));
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            super::GatewayCronSessionFrame::Execution {
+                kind: hermes_cron::SessionEventKind::MessageInterim,
+                payload,
+                ..
+            } if payload["text"] == "" && payload["already_streamed"] == true
+        ));
+        let (replay, still_executing) = authority.replay_after(session_id, None);
+        assert!(!still_executing);
+        assert!(replay.is_empty());
+
+        assert!(authority.claim(session_id, 8).is_some());
+        authority
+            .publish_execution(
+                session_id,
+                8,
+                hermes_cron::SessionEventKind::TurnFailed,
+                serde_json::json!({"failed": true, "error": "cancelled"}),
+            )
+            .unwrap();
+        authority.finish(session_id, 8);
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            super::GatewayCronSessionFrame::Execution {
+                kind: hermes_cron::SessionEventKind::TurnFailed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn claimed_cron_turn_publishes_live_text_reasoning_and_tool_progress() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CronProbeTool));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(LiveCronProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            release: Arc::clone(&release),
+        });
+        let authority = Arc::new(MemoryCronAuthority::new());
+        let executor = cron_executor_with_registry(provider, registry)
+            .with_test_session_authority(Arc::clone(&authority) as Arc<dyn SessionEventAuthority>);
+        let executor = Arc::new(executor);
+        let job = scheduled_job();
+        let claimed_session = format!("cron-job-{}", job.id);
+        authority.bind(&claimed_session, 7);
+        let live = authority.admit(&claimed_session);
+        live.set_show_reasoning(true);
+        live.viewer_joined();
+        executor.wire_claimed_run(&job, 7);
+
+        let running = {
+            let executor = Arc::clone(&executor);
+            let job = job.clone();
+            tokio::spawn(async move {
+                executor
+                    .execute_with_cancel(job, tokio::sync::watch::channel(false).1)
+                    .await
+                    .unwrap()
+            })
+        };
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let frames = authority.frames();
+                let has = |kind| frames.iter().any(|(_, current, _)| *current == kind);
+                if has(hermes_cron::SessionEventKind::MessageDelta)
+                    && has(hermes_cron::SessionEventKind::ReasoningDelta)
+                    && has(hermes_cron::SessionEventKind::ToolStart)
+                    && has(hermes_cron::SessionEventKind::ToolComplete)
+                {
+                    break frames;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !running.is_finished(),
+            "the provider response is still open"
+        );
+        assert!(observed.iter().any(|(generation, kind, payload)| {
+            *generation == 7
+                && *kind == hermes_cron::SessionEventKind::ReasoningDelta
+                && payload["text"] == "checking the probe"
+        }));
+        assert!(observed.iter().any(|(_, kind, payload)| {
+            *kind == hermes_cron::SessionEventKind::MessageDelta && payload["text"] == "live answer"
+        }));
+        assert!(observed.iter().any(|(_, kind, payload)| {
+            *kind == hermes_cron::SessionEventKind::ToolComplete && payload["name"] == "cron_probe"
+        }));
+
+        release.notify_one();
+        let result = running.await.unwrap();
+        assert!(result.ok);
+        assert_eq!(result.summary, "live answer");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_without_an_authority_wires_nothing_and_keeps_a_fresh_session() {
+        let executor = cron_executor_with(Arc::new(ScriptedCronProvider {
+            replies: vec![ChatResponse {
+                message: Message::assistant("done", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "scripted".to_owned(),
+            }],
+            failure: "HTTP 503: scripted overload".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let job = scheduled_job();
+
+        executor.wire_claimed_run(&job, 7);
+        assert!(
+            stashed_claim_wire(&executor, &job.id).is_none(),
+            "a run nobody can open is never touched"
+        );
+
+        let result = executor.execute(job).await.unwrap();
+        assert!(result.ok);
+        assert!(
+            executor
+                .store
+                .get_session(&SessionId("cron-job-scheduled-report".to_owned()))
+                .unwrap()
+                .is_none(),
+            "an unwired run owns its own fresh session"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_attended_scheduled_runs_reuse_the_watched_session() {
+        let replies = ["first", "second", "watched"]
+            .into_iter()
+            .map(|text| ChatResponse {
+                message: Message::assistant(text, None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "scripted".to_owned(),
+            })
+            .collect();
+        let authority = Arc::new(super::GatewayCronSessionAuthority::new());
+        let executor = cron_executor_with(Arc::new(ScriptedCronProvider {
+            replies,
+            failure: "unexpected extra model call".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_session_authority(Arc::clone(&authority));
+        let job = scheduled_job();
+
+        for generation in [7, 8] {
+            executor.wire_claimed_run(&job, generation);
+            assert!(stashed_claim_wire(&executor, &job.id).is_none());
+            let result = executor
+                .execute_with_cancel(job.clone(), tokio::sync::watch::channel(false).1)
+                .await
+                .unwrap();
+            assert!(result.ok);
+        }
+        let fresh: Vec<_> = executor
+            .store
+            .list_sessions(10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .filter(|id| id.as_str().starts_with("cron-run-scheduled-report-"))
+            .collect();
+        assert_eq!(fresh.len(), 2);
+        assert_ne!(fresh[0], fresh[1]);
+        let mut unattended_answers = Vec::new();
+        for session_id in &fresh {
+            let messages = executor.store.load_messages(session_id).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .count(),
+                1,
+                "each unattended fire has exactly its own prompt"
+            );
+            assert!(!messages.iter().any(|message| message.content == "watched"));
+            let has_first = messages.iter().any(|message| message.content == "first");
+            let has_second = messages.iter().any(|message| message.content == "second");
+            assert_ne!(has_first, has_second, "no transcript carries both fires");
+            unattended_answers.push(if has_first { "first" } else { "second" });
+        }
+        unattended_answers.sort_unstable();
+        assert_eq!(unattended_answers, ["first", "second"]);
+
+        let watched_id = SessionId(format!("cron-job-{}", job.id));
+        let mut viewer = authority.open_viewer(watched_id.as_str()).unwrap();
+        assert_eq!(
+            authority
+                .live_session(watched_id.as_str())
+                .unwrap()
+                .subscriber_count(),
+            1
+        );
+        executor.wire_claimed_run(&job, 9);
+        assert!(stashed_claim_wire(&executor, &job.id).is_some());
+        let result = executor
+            .execute_with_cancel(job.clone(), tokio::sync::watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(result.ok);
+        let watched = executor.store.load_messages(&watched_id).unwrap();
+        assert_eq!(
+            watched
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count(),
+            1
+        );
+        assert!(watched.iter().any(|message| message.content == "watched"));
+        let streamed = std::iter::from_fn(|| viewer.frames.try_recv().ok()).any(|frame| {
+            matches!(
+                frame,
+                super::GatewayCronSessionFrame::Execution {
+                    kind: hermes_cron::SessionEventKind::MessageInterim,
+                    payload,
+                    ..
+                } if payload["text"] == "watched"
+            )
+        });
+        assert!(streamed, "the attached viewer receives the live reply");
+        authority.close_viewer(watched_id.as_str());
+    }
+
+    #[tokio::test]
+    async fn concurrent_attended_runs_publish_only_into_their_own_sessions() {
+        let authority = Arc::new(super::GatewayCronSessionAuthority::new());
+        let executor = cron_executor_with(Arc::new(TaggedCronProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_session_authority(Arc::clone(&authority));
+        let job_a = CronJobRecord {
+            id: "job-a".to_owned(),
+            name: "Job A".to_owned(),
+            prompt: "tag-a".to_owned(),
+            ..scheduled_job()
+        };
+        let job_b = CronJobRecord {
+            id: "job-b".to_owned(),
+            name: "Job B".to_owned(),
+            prompt: "tag-b".to_owned(),
+            ..scheduled_job()
+        };
+        let session_a = SessionId("cron-job-job-a".to_owned());
+        let session_b = SessionId("cron-job-job-b".to_owned());
+        // One counted viewer per session before either claim is wired, so both
+        // runs are attended and both claims are admitted.
+        let mut viewer_a = authority.open_viewer(session_a.as_str()).unwrap();
+        let mut viewer_b = authority.open_viewer(session_b.as_str()).unwrap();
+        executor.wire_claimed_run(&job_a, 1);
+        executor.wire_claimed_run(&job_b, 2);
+
+        // Both attended runs execute simultaneously; the provider barrier
+        // proves neither finishes before the other has started.
+        let (result_a, result_b) = tokio::join!(
+            executor.execute_with_cancel(job_a, tokio::sync::watch::channel(false).1),
+            executor.execute_with_cancel(job_b, tokio::sync::watch::channel(false).1),
+        );
+        assert!(result_a.unwrap().ok);
+        assert!(result_b.unwrap().ok);
+
+        let interim_texts = |viewer: &mut super::GatewayCronSessionViewer| {
+            std::iter::from_fn(|| viewer.frames.try_recv().ok())
+                .filter_map(|frame| match frame {
+                    super::GatewayCronSessionFrame::Execution {
+                        kind: hermes_cron::SessionEventKind::MessageInterim,
+                        payload,
+                        ..
+                    } => payload
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let texts_a = interim_texts(&mut viewer_a);
+        let texts_b = interim_texts(&mut viewer_b);
+        assert!(
+            texts_a.iter().any(|text| text.contains("answer-a")),
+            "viewer A watches its own run: {texts_a:?}"
+        );
+        assert!(
+            !texts_a.iter().any(|text| text.contains("answer-b")),
+            "viewer A never sees job B's frames: {texts_a:?}"
+        );
+        assert!(
+            texts_b.iter().any(|text| text.contains("answer-b")),
+            "viewer B watches its own run: {texts_b:?}"
+        );
+        assert!(
+            !texts_b.iter().any(|text| text.contains("answer-a")),
+            "viewer B never sees job A's frames: {texts_b:?}"
+        );
+        authority.close_viewer(session_a.as_str());
+        authority.close_viewer(session_b.as_str());
     }
 
     #[test]
@@ -7390,5 +8969,346 @@ mod tests {
 
         mcp_server.abort();
         llm_server.abort();
+    }
+}
+
+/// `Tool::execute` coverage for the two speech tools as
+/// [`build_native_tooling_with_vision`] registers them: one voice session
+/// attached to both, through which a multi-sentence Edge reply is synthesized
+/// and a voice note is committed.
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod media_tool_execute_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use hermes_core::{
+        ApprovalConfig, ApprovalMode, HermesError, HermesHome, SecretScope, SessionId,
+    };
+    use hermes_media::{
+        DEFAULT_TTS_CHUNK_CHARS, PlaybackHistory, SpeakTool, TinyAsrProvider, TranscribeTool,
+        VoiceMode, VoiceModeController, build_wav_pcm16, split_tts_sentences,
+    };
+    use hermes_security::{ApprovalEngine, PathPolicy};
+    use hermes_skills::{SecretPromptRun, SkillManager};
+    use hermes_storage::StateStore;
+    use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
+    use hermes_tools::{Tool, ToolContext};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    /// A session rooted at `root` whose secret scope resolves provider keys.
+    fn tool_context(root: &Path, secrets: SecretScope) -> ToolContext {
+        let home = HermesHome::new(root.join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
+        ToolContext {
+            workspace_root: root.to_path_buf(),
+            hermes_home: home.clone(),
+            path_policy: PathPolicy::new(root).unwrap(),
+            approval: ApprovalEngine::new(ApprovalConfig {
+                mode: ApprovalMode::Yolo,
+                ..ApprovalConfig::default()
+            })
+            .unwrap(),
+            store: Arc::new(StateStore::open_in_memory().unwrap()),
+            skills: Arc::new(SkillManager::new(&home, Vec::new())),
+            terminal,
+            bg_processes: Arc::new(BackgroundProcessRegistry::new(root.to_path_buf())),
+            session_id: SessionId::generate(),
+            call_id: None,
+            cancel_rx: None,
+            secrets: Arc::new(secrets),
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            subagent_runner: None,
+            secret_prompt_run: SecretPromptRun::default(),
+            secret_capture: None,
+        }
+    }
+
+    /// The voice session the speech tools share, listening continuously as
+    /// the registered one does and recording what was played through
+    /// `history`.
+    fn shared_voice_session(
+        history: PlaybackHistory,
+    ) -> Arc<std::sync::Mutex<VoiceModeController>> {
+        Arc::new(std::sync::Mutex::new(
+            VoiceModeController::new(VoiceMode::Continuous).with_playback_history(history),
+        ))
+    }
+
+    /// Make `script` executable.
+    #[cfg(unix)]
+    fn executable(script: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut permissions = std::fs::metadata(script).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(script, permissions).unwrap();
+    }
+
+    /// A two-sentence reply too long for one playback chunk.
+    fn two_sentence_reply() -> String {
+        let long = "word ".repeat(20);
+        format!("First sentence {long}ends here. Second sentence {long}ends here too.")
+    }
+
+    /// The padded Edge clip every stub answers with: 200 ms of silence, half a
+    /// second of sound, then 900 ms of silence, at 24 kHz.
+    fn padded_edge_clip() -> Vec<u8> {
+        let rate = 24_000_usize;
+        let mut samples = vec![0_i16; rate / 5];
+        samples.extend(vec![3_000_i16; rate / 2]);
+        samples.extend(vec![0_i16; rate * 9 / 10]);
+        build_wav_pcm16(&samples, 24_000, 1).unwrap()
+    }
+
+    /// A stub ffmpeg that keeps what it is given on standard input in the
+    /// returned `received` file and answers with `answer`.
+    #[cfg(unix)]
+    fn stub_ffmpeg(root: &Path, answer: &Path) -> (PathBuf, PathBuf) {
+        let received = root.join("received.bin");
+        let decoder = root.join("ffmpeg");
+        std::fs::write(
+            &decoder,
+            format!(
+                "#!/bin/sh\ncat > \"{}\"\ncat \"{}\"\n",
+                received.display(),
+                answer.display()
+            ),
+        )
+        .unwrap();
+        executable(&decoder);
+        (decoder, received)
+    }
+
+    /// A stub `edge-tts` that logs every text it is asked to speak in the
+    /// returned log and answers with the clip at `mp3`.
+    #[cfg(unix)]
+    fn stub_edge_tts(root: &Path, mp3: &Path) -> (PathBuf, PathBuf) {
+        let spoken = root.join("spoken.log");
+        let command = root.join("edge-tts");
+        std::fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$2\" >> \"{}\"\n/bin/cp \"{}\" \"$6\"\n",
+                spoken.display(),
+                mp3.display()
+            ),
+        )
+        .unwrap();
+        executable(&command);
+        (command, spoken)
+    }
+
+    /// The Edge argv template [`SpeakTool::edge`] ships with.
+    #[cfg(unix)]
+    fn edge_args() -> Vec<String> {
+        [
+            "--text",
+            "{text}",
+            "--voice",
+            "{voice}",
+            "--write-media",
+            "{output}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    /// A local transcription endpoint that hears nothing, so an empty
+    /// transcript is all the configured engine ever returns.
+    async fn silent_transcription_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::Router;
+        use axum::routing::post;
+
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|| async { axum::Json(json!({"text": ""})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, server)
+    }
+
+    /// A stub TinyASR engine under `root` that hears "recovered words".
+    #[cfg(unix)]
+    fn stub_tinyasr(root: &Path) -> TinyAsrProvider {
+        use hermes_media::stt::{TINYASR_LID_FILE, TINYASR_VAD_FILE};
+
+        let engine = root.join("hermes-asr");
+        std::fs::write(
+            &engine,
+            r#"#!/bin/sh
+cat >/dev/null
+if [ "$1" = "detect" ]; then
+  printf '%s' '{"language":"en","speech":6.0,"p":0.95}'
+else
+  printf '%s' '{"text":"recovered words"}'
+fi
+"#,
+        )
+        .unwrap();
+        executable(&engine);
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE, "en-ru-uk.tzf"] {
+            std::fs::write(root.join(name), b"model").unwrap();
+        }
+        TinyAsrProvider::new(&engine, root)
+            .with_language("en")
+            .with_system_language("en")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speak_execute_synthesizes_each_edge_sentence_through_the_shared_voice_session() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let clip = [0xff, 0xfb, 0x90, 0x64];
+        let mp3 = root.join("edge-clip.mp3");
+        let padded = root.join("padded.wav");
+        std::fs::write(&mp3, clip).unwrap();
+        std::fs::write(&padded, padded_edge_clip()).unwrap();
+        let (decoder, received_clips) = stub_ffmpeg(root, &padded);
+        let (command, spoken) = stub_edge_tts(root, &mp3);
+        let history = PlaybackHistory::default();
+        history.record_played("Heard before.");
+        let voice_controller = shared_voice_session(history.clone());
+        // The default Edge tool synthesizes MP3.
+        let tool = SpeakTool::edge()
+            .with_command(command.to_string_lossy().into_owned(), edge_args())
+            .with_ffmpeg(Some(decoder))
+            .with_voice_controller(Arc::clone(&voice_controller));
+        let context = tool_context(root, SecretScope::in_memory());
+        let text = two_sentence_reply();
+
+        let result = Tool::execute(&tool, json!({"text": text, "path": "reply.mp3"}), &context)
+            .await
+            .unwrap();
+
+        assert!(!result.is_error);
+        assert_eq!(result.metadata["provider"], "edge");
+        assert_eq!(result.metadata["path"], "reply.mp3");
+        // Each sentence was decoded and paced, and the paced WAV clips were
+        // joined into the one file.
+        assert_eq!(result.metadata["format"], "wav");
+        assert_eq!(result.metadata["content_type"], "audio/wav");
+        let requested: Vec<String> = std::fs::read_to_string(&spoken)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            requested,
+            split_tts_sentences(&text, DEFAULT_TTS_CHUNK_CHARS)
+        );
+        assert_eq!(std::fs::read(received_clips).unwrap(), clip);
+        // 50 ms of lead, half a second of sound, and 350 ms of tail: 21_600
+        // samples at 24 kHz, twice.
+        let written = std::fs::read(root.join("reply.mp3")).unwrap();
+        assert_eq!(written.len(), 44 + 2 * 2 * 21_600, "{}", written.len());
+        // Speaking to a file is not a played reply: the session's history is
+        // left to the playback pipeline.
+        assert_eq!(history.last_played().as_deref(), Some("Heard before."));
+        assert_eq!(voice_controller.lock().unwrap().turn_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcribe_execute_commits_a_voice_note_through_the_shared_voice_session() {
+        let (base, server) = silent_transcription_endpoint().await;
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(
+            root.join("voice.wav"),
+            build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap(),
+        )
+        .unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("OPENAI_API_KEY", "tool-stt-fallback-key")
+            .unwrap();
+        let context = tool_context(root, secrets);
+        let voice_controller = shared_voice_session(PlaybackHistory::default());
+        let tool = || {
+            TranscribeTool::new()
+                .with_base_url(&base, true)
+                .with_tinyasr_fallback(stub_tinyasr(root))
+                .with_voice_controller(Arc::clone(&voice_controller))
+        };
+        let note = json!({"path": "voice.wav", "voice_note": true});
+
+        // The configured engine heard nothing. TinyASR recovered the words,
+        // and the session committed them as a turn.
+        let recovered = Tool::execute(&tool(), note.clone(), &context)
+            .await
+            .unwrap();
+        assert!(!recovered.is_error);
+        assert_eq!(recovered.metadata["provider"], "tinyasr");
+        assert_eq!(recovered.metadata["text"], "recovered words");
+        assert_eq!(recovered.metadata["no_speech"], false);
+        assert_eq!(recovered.metadata["accepted"], true);
+        assert!(recovered.metadata["notice"].is_null());
+        assert_eq!(
+            voice_controller
+                .lock()
+                .unwrap()
+                .turns()
+                .last()
+                .map(|turn| turn.text.as_str()),
+            Some("recovered words")
+        );
+
+        // Without the second opinion the note is silent: the session names the
+        // recording and commits no turn.
+        let silent = TranscribeTool::new()
+            .with_base_url(&base, true)
+            .without_tinyasr_fallback()
+            .with_voice_controller(Arc::clone(&voice_controller));
+        let empty = Tool::execute(&silent, note, &context).await.unwrap();
+        assert_eq!(empty.metadata["provider"], "openai-stt");
+        assert_eq!(empty.metadata["no_speech"], true);
+        assert_eq!(empty.metadata["accepted"], false);
+        let notice = empty.metadata["notice"].as_str().unwrap();
+        assert!(notice.contains("voice.wav"), "{notice}");
+        assert_eq!(voice_controller.lock().unwrap().turn_count(), 1);
+
+        // An ordinary transcription is no voice note: nothing is committed and
+        // nothing reports whether it was.
+        let plain = Tool::execute(&tool(), json!({"path": "voice.wav"}), &context)
+            .await
+            .unwrap();
+        assert_eq!(plain.metadata["text"], "recovered words");
+        assert!(!plain.metadata.as_object().unwrap().contains_key("accepted"));
+        assert_eq!(voice_controller.lock().unwrap().turn_count(), 1);
+
+        // A voice note with no session to commit to is returned uncommitted.
+        let orphan = TranscribeTool::new()
+            .with_base_url(&base, true)
+            .without_tinyasr_fallback();
+        let uncommitted = Tool::execute(
+            &orphan,
+            json!({"path": "voice.wav", "voice_note": true}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uncommitted.metadata["accepted"], false);
+        assert!(uncommitted.metadata["notice"].is_string());
+
+        // The flag is a boolean, nothing else.
+        let error = Tool::execute(
+            &tool(),
+            json!({"path": "voice.wav", "voice_note": "yes"}),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)), "{error:?}");
+        server.abort();
     }
 }

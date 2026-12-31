@@ -283,6 +283,7 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         )
         .route("/api/skills/toggle", axum::routing::put(toggle_skill))
         .route("/api/skills/lock", axum::routing::put(lock_skill))
+        .route("/api/skills/hub/update-one", post(update_one_skill_hub))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/search", get(search_sessions))
         .route(
@@ -745,6 +746,8 @@ struct SkillSummary {
     enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hub_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -786,6 +789,46 @@ struct SkillLockRequest {
     locked: bool,
     path: Option<String>,
     #[allow(dead_code)]
+    profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillUpdateOneRequest {
+    name: String,
+    #[serde(default)]
+    profile: Option<String>,
+    /// Optional Skills Hub source selector (`official` or `github`).
+    #[serde(default)]
+    source: Option<String>,
+    /// Optional index URL registering the selected source, mirroring the
+    /// CLI's `--index-url` flag.
+    #[serde(default)]
+    index_url: Option<String>,
+}
+
+/// The Skills Hub source a one-skill update names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillUpdateSource {
+    /// The bundled official registry.
+    Official,
+    /// The GitHub community registry.
+    GitHub,
+}
+
+impl SkillUpdateSource {
+    /// The ecosystem source this selector names.
+    const fn to_source(self) -> hermes_ecosystem::SkillHubSource {
+        match self {
+            Self::Official => hermes_ecosystem::SkillHubSource::Official,
+            Self::GitHub => hermes_ecosystem::SkillHubSource::GitHub,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillProfileQuery {
+    #[serde(default)]
     profile: Option<String>,
 }
 
@@ -1247,6 +1290,7 @@ async fn capabilities() -> Response {
                 "/v1/capabilities",
                 "/v1/toolsets",
                 "/v1/skills",
+                "/api/skills/hub/update-one",
                 "/v1/models",
                 "/v1/chat/completions",
                 "/v1/responses",
@@ -1609,12 +1653,13 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
     if let Some(manager) = state.agent.skill_manager() {
-        let (entries, locked, disabled) =
+        let (entries, locked, disabled, hub_names) =
             match crate::server::run_blocking_storage(&state.storage_permits, move || {
                 let locked = manager.locked_skill_names();
                 let disabled = load_disabled_skill_names(&manager)?;
                 let entries = skill_configuration(&manager)?;
-                Ok((entries, locked, disabled))
+                let hub_names = hub_lock_names(&manager);
+                Ok((entries, locked, disabled, hub_names))
             })
             .await
             {
@@ -1678,6 +1723,8 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
                 .and_then(|record| record.path.parent())
                 .and_then(Path::file_name)
                 .map(|name| name.to_string_lossy().into_owned());
+            let folder_key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+            let hub_name = hub_names.get(&folder_key).cloned();
             skills.push(SkillSummary {
                 enabled: Some(!disabled.contains(disabled_name) && revoked.is_none()),
                 name,
@@ -1686,6 +1733,7 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
                 path: Some(path),
                 revoked,
                 locked: Some(lock_key.is_some_and(|key| locked.contains(&key))),
+                hub_name,
             });
         }
         skills.sort_by(|left, right| {
@@ -1753,6 +1801,7 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
             revoked: None,
             enabled: None,
             locked: None,
+            hub_name: None,
         })
         .collect();
     let count = skills.len();
@@ -2089,6 +2138,294 @@ async fn toggle_skill(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Re
             .into_response(),
         Err(error) => skill_failure(&error, gateway_secrets, profile_secrets),
     }
+}
+
+/// Validate a single-skill hub update name.
+///
+/// Hub skill names may be Unicode and may contain spaces or `a..b`, but never
+/// a leading `-` (option injection), path separators, `:`, control characters,
+/// or more than 128 characters.
+fn validate_hub_skill_name(raw: &str) -> Result<String, Response> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.chars().count() > MAX_SKILL_LABEL_CHARS
+        || name.chars().any(char::is_control)
+        || name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | ':'))
+    {
+        return Err(crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid skill name",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Maximum characters of one skill error echoed in an HTTP response body.
+const MAX_SKILL_ERROR_CHARS: usize = 240;
+
+/// Update exactly one hub-installed skill through its lock record.
+///
+/// The single-skill route exists so a server without it refuses the call
+/// instead of falling back to the bulk update route, which would ignore
+/// `name` and update every skill. The request runs the real Skills Hub
+/// update for the validated name and reports success only after the update
+/// completed; unknown, uninstalled, and failed updates fail closed.
+async fn update_one_skill_hub(
+    State(state): State<Arc<RuntimeState>>,
+    Query(query): Query<SkillProfileQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let Ok(request) = serde_json::from_slice::<SkillUpdateOneRequest>(&body) else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body");
+    };
+    let Ok(name) = validate_hub_skill_name(&request.name) else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid skill name");
+    };
+    let target_profile = request
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .or_else(|| {
+            query
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|profile| !profile.is_empty())
+        });
+    if let Some(profile) = target_profile
+        && profile != crate::session_commands::active_profile(&state)
+    {
+        return crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "Skill updates run in the gateway's active profile",
+        );
+    }
+    let hub_source = match request.source.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("official") => Some(SkillUpdateSource::Official),
+        Some("github") => Some(SkillUpdateSource::GitHub),
+        Some(_) => {
+            return crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "source must be official or github",
+            );
+        }
+    };
+    let index_url = request
+        .index_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
+    if index_url.is_some() && hub_source.is_none() {
+        return crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "index_url requires source to be specified",
+        );
+    }
+    if hub_source == Some(SkillUpdateSource::Official) && index_url.is_some() {
+        return crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "the official Skills Hub source is bundled and trusted; index_url may only \
+             register the untrusted GitHub remote source",
+        );
+    }
+    let Some(manager) = state.agent.skill_manager() else {
+        return crate::server::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Skills are unavailable",
+        );
+    };
+    let record = match manager.find(&name) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return crate::server::error_response(
+                StatusCode::NOT_FOUND,
+                format!("Skill '{name}' is not installed"),
+            );
+        }
+        Err(error) => {
+            return crate::server::error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                sanitize_skill_error(&error),
+            );
+        }
+    };
+    let Some((lock_path, lock_name)) = hub_update_target(&manager, &record) else {
+        return crate::server::error_response(
+            StatusCode::NOT_FOUND,
+            format!("Skill '{name}' is not installed from the Skills Hub"),
+        );
+    };
+    let client = hub_update_client(&state, hub_source, index_url);
+    match client
+        .update(&lock_name, manager.skills_root(), &lock_path)
+        .await
+    {
+        Ok(installed) => {
+            let mut payload = json!({
+                "ok": true,
+                "updated": true,
+                "action": "skills",
+                "name": installed.entry.name,
+                "version": installed.entry.version,
+                "source": installed.entry.source.policy_id(),
+                "installed_dir": installed.installed_dir,
+            });
+            if let Some(profile) = target_profile {
+                payload["profile"] = json!(profile);
+            }
+            (StatusCode::OK, Json(payload)).into_response()
+        }
+        Err(error) => skill_update_error_response(&error),
+    }
+}
+
+/// Build the Skills Hub client one update runs with.
+///
+/// The request's TLS and private-address policy comes from the gateway
+/// config; a remote `index_url` makes the update online, so it opts into the
+/// bounded revoked-list refresh the CLI install runs.
+fn hub_update_client(
+    state: &RuntimeState,
+    hub_source: Option<SkillUpdateSource>,
+    index_url: Option<&str>,
+) -> hermes_ecosystem::SkillsHubClient {
+    let (require_https, allow_private) =
+        state.agent.hermes_config().map_or((true, false), |config| {
+            (
+                config.security.require_https_downloads,
+                config.security.allow_private_urls,
+            )
+        });
+    let mut client = hermes_ecosystem::SkillsHubClient::new()
+        .with_require_https_downloads(require_https)
+        .with_allow_private(allow_private);
+    // A remote index URL makes the update online, so it opts into the bounded
+    // revoked list refresh the CLI install runs; an offline update never
+    // spends the request.
+    if index_url.is_some() {
+        client = client.with_revocation_list_refresh(true);
+    }
+    if let Some(dir) = state
+        .agent
+        .hermes_home()
+        .map(|home| home.cache_dir().join("skills-hub"))
+    {
+        client = client.with_index_cache_dir(dir);
+    }
+    if let (Some(source), Some(url)) = (hub_source, index_url) {
+        client = client.with_source_url(source.to_source(), url);
+    }
+    client
+}
+
+/// Map one failed Skills Hub update onto its HTTP error response.
+fn skill_update_error_response(error: &HermesError) -> Response {
+    let (status, message) = match error {
+        HermesError::NotFound(_) => (StatusCode::NOT_FOUND, sanitize_skill_error(error)),
+        HermesError::Validation(_) => (StatusCode::BAD_REQUEST, sanitize_skill_error(error)),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            sanitize_skill_error(error),
+        ),
+    };
+    crate::server::error_response(status, message)
+}
+
+/// The lock file and recorded lock name that own one installed skill.
+///
+/// The declared skill name may differ from the lock name, and updates only
+/// know the recorded name. The skill's own install folder decides the record;
+/// a lock row that names a different folder never claims the skill.
+fn hub_update_target(
+    manager: &hermes_skills::SkillManager,
+    record: &hermes_skills::SkillRecord,
+) -> Option<(PathBuf, String)> {
+    let tree = manager.skills_root();
+    let folder = record.path.parent()?;
+    let folder_key = std::fs::canonicalize(folder).ok()?;
+    let mut lock_paths = vec![tree.join(".hub").join("lock.json")];
+    if let Some(home) = manager.home_root() {
+        let cli_lock = home.join("skills.lock.json");
+        if !lock_paths.contains(&cli_lock) {
+            lock_paths.push(cli_lock);
+        }
+    }
+    for lock_path in lock_paths {
+        for entry in hermes_skills::read_lock_records(&lock_path) {
+            let Some(install) = hermes_skills::resolve_install_dir(
+                tree,
+                &entry.name,
+                entry.install_path.as_deref(),
+            ) else {
+                continue;
+            };
+            let Ok(key) = std::fs::canonicalize(&install) else {
+                continue;
+            };
+            if key == folder_key {
+                return Some((lock_path, entry.name));
+            }
+        }
+    }
+    None
+}
+
+/// Redact and bound one skill error for an HTTP response body.
+fn sanitize_skill_error(error: &HermesError) -> String {
+    let text = error.to_string();
+    let redacted = Redactor::redact_text(&text, None);
+    text_limit(&redacted, MAX_SKILL_ERROR_CHARS)
+}
+
+fn text_limit(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut bounded: String = text.chars().take(limit).collect();
+    bounded.push('…');
+    bounded
+}
+
+/// Map each installed hub folder to the name its lock file records.
+///
+/// The declared skill name may differ from the lock name, and updates and
+/// uninstalls only know the recorded name. Damaged entries are skipped.
+fn hub_lock_names(manager: &hermes_skills::SkillManager) -> BTreeMap<PathBuf, String> {
+    let tree = manager.skills_root();
+    let mut lock_paths = vec![tree.join(".hub").join("lock.json")];
+    if let Some(home) = manager.home_root() {
+        let cli_lock = home.join("skills.lock.json");
+        if !lock_paths.contains(&cli_lock) {
+            lock_paths.push(cli_lock);
+        }
+    }
+    let mut names = BTreeMap::new();
+    for lock_path in lock_paths {
+        for record in hermes_skills::read_lock_records(&lock_path) {
+            let Some(folder) = hermes_skills::resolve_install_dir(
+                tree,
+                &record.name,
+                record.install_path.as_deref(),
+            ) else {
+                continue;
+            };
+            if !folder.is_dir() {
+                continue;
+            }
+            if let Ok(key) = std::fs::canonicalize(&folder) {
+                names.insert(key, record.name.clone());
+            }
+        }
+    }
+    names
 }
 
 /// Switch the agent's active model after verifying that session `id` exists.
@@ -5694,8 +6031,9 @@ mod tests {
     use async_trait::async_trait;
     use axum::Router;
     use axum::extract::Path as AxumPath;
+    use axum::extract::State;
     use axum::http::StatusCode;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use hermes_core::{
         GatewayConfig, HermesResult, Message, SecretScope, SessionId, SessionMetadata, TokenUsage,
         ToolCall,
@@ -5733,6 +6071,138 @@ mod tests {
                 usage: TokenUsage::default(),
                 served_model: None,
             })
+        }
+    }
+
+    /// Test backend exposing a real skill registry over a throwaway home.
+    struct SkillHubAgent {
+        _home_dir: TempDir,
+        home: hermes_core::HermesHome,
+        skills: Arc<hermes_skills::SkillManager>,
+        config: HermesConfig,
+    }
+
+    impl SkillHubAgent {
+        fn new() -> Self {
+            let home_dir = tempdir().unwrap();
+            let home = hermes_core::HermesHome::new(home_dir.path(), "default").unwrap();
+            home.ensure_layout().unwrap();
+            let skills = Arc::new(hermes_skills::SkillManager::new(&home, Vec::new()));
+            let mut config = HermesConfig::default();
+            // The hub fixture serves its index over loopback HTTP, which the
+            // default SSRF policy refuses.
+            config.security.allow_private_urls = true;
+            Self {
+                _home_dir: home_dir,
+                home,
+                skills,
+                config,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GatewayAgent for SkillHubAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: "unused".to_owned(),
+                usage: TokenUsage::default(),
+                served_model: None,
+            })
+        }
+
+        fn skill_manager(&self) -> Option<Arc<hermes_skills::SkillManager>> {
+            Some(Arc::clone(&self.skills))
+        }
+
+        fn hermes_home(&self) -> Option<&hermes_core::HermesHome> {
+            Some(&self.home)
+        }
+
+        fn hermes_config(&self) -> Option<&HermesConfig> {
+            Some(&self.config)
+        }
+    }
+
+    fn skill_hub_agent() -> SkillHubAgent {
+        SkillHubAgent::new()
+    }
+
+    /// Serve one Skills Hub index naming the v2 bundle and the v2 bundle body.
+    async fn serve_hub_index(skill_body_v2: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let entry = json!({
+            "name": "test-skill",
+            "version": "2.0.0",
+            "description": "Test skill",
+            "source": "git_hub",
+            "download_url": format!("{base}/SKILL.md"),
+            "sha256": Redactor::sha256_hex(skill_body_v2.as_bytes()),
+        });
+        let shared = Arc::new((json!([entry]), skill_body_v2.to_owned()));
+        let app = Router::new()
+            .route(
+                "/index.json",
+                get(|State(state): State<Arc<(Value, String)>>| async move {
+                    axum::Json(state.0.clone())
+                }),
+            )
+            .route(
+                "/SKILL.md",
+                get(|State(state): State<Arc<(Value, String)>>| async move { state.1.clone() }),
+            )
+            .with_state(shared);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    /// A dashboard fixture whose backend exposes the given agent.
+    async fn skill_hub_fixture(agent: Arc<dyn GatewayAgent>) -> DashboardFixture {
+        let home = tempdir().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let session = test_session();
+        store.create_session(&session).unwrap();
+        store
+            .append_message(&session.id, &Message::user("dashboard message"))
+            .unwrap();
+        store.upsert_cron_job(&test_job()).unwrap();
+        let pairing = Arc::new(Mutex::new(
+            PairingGate::new(b"dashboard-test-pairing").unwrap(),
+        ));
+        let (router, _, controls) = build_router_for_test_with_options(
+            agent,
+            Arc::clone(&pairing),
+            TestRouterOptions {
+                bearer_token: Some(Zeroizing::new("dashboard-token".to_owned())),
+                store: Some(Arc::clone(&store)),
+                hermes_home: Some(home.path().to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        DashboardFixture {
+            base: format!("http://{address}"),
+            session,
+            home,
+            store,
+            controls,
+            pairing,
+            server,
         }
     }
 
@@ -12789,5 +13259,191 @@ mod tests {
         assert_dashboard_epoch(row.get("turn_started_at"), expected);
         drop(active);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_skill_hub_update_one_validates_names_without_a_skill_manager() {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+        let url = format!("{}/api/skills/hub/update-one", fixture.base);
+
+        for bad in [
+            "--force",
+            "-f",
+            "   ",
+            "",
+            "../bad",
+            "a/b",
+            "a:b",
+            "--profile=researcher",
+            "a\nb",
+        ] {
+            let response = client
+                .post(&url)
+                .bearer_auth("dashboard-token")
+                .json(&json!({"name": bad}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        for body in [
+            json!({"name": "anatomy", "index_url": "https://index.example.invalid/i.json"}),
+            json!({"name": "anatomy", "source": "official", "index_url": "https://index.example.invalid/i.json"}),
+            json!({"name": "anatomy", "source": "clawhub"}),
+        ] {
+            let response = client
+                .post(&url)
+                .bearer_auth("dashboard-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        // A backend without a skill registry refuses fail-closed after the
+        // request itself validates.
+        for valid in ["数据分析", "café", "a b", "a..b"] {
+            let response = client
+                .post(&url)
+                .bearer_auth("dashboard-token")
+                .json(&json!({"name": valid}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{valid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_skill_hub_update_one_refuses_an_uninstalled_skill() {
+        let agent = skill_hub_agent();
+        let fixture = skill_hub_fixture(Arc::new(agent)).await;
+        let client = test_client();
+        let url = format!("{}/api/skills/hub/update-one", fixture.base);
+        let response = client
+            .post(&url)
+            .bearer_auth("dashboard-token")
+            .json(&json!({"name": "never-installed"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let payload: Value = response.json().await.unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("never-installed")),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_skill_hub_update_one_executes_the_real_hub_update() {
+        let skill_body_v1 =
+            "---\nname: test-skill\ndescription: Test skill\nversion: 1.0.0\n---\n\n# Test skill\n";
+        let skill_body_v2 = "---\nname: test-skill\ndescription: Test skill\nversion: 2.0.0\n---\n\n# Test skill, updated\n";
+        let base = serve_hub_index(skill_body_v2).await;
+        let agent = skill_hub_agent();
+        let lock_path = agent.home.root().join("skills.lock.json");
+        let skills_dir = agent.home.skills_dir();
+        let entry_v1 = hermes_ecosystem::SkillHubEntry {
+            name: "test-skill".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Test skill".to_owned(),
+            source: hermes_ecosystem::SkillHubSource::GitHub,
+            download_url: format!("{base}/SKILL.md"),
+            sha256: Redactor::sha256_hex(skill_body_v1.as_bytes()),
+            category: None,
+            tags: Vec::new(),
+            author: None,
+            identifier: None,
+            extra_files: Vec::new(),
+        };
+        hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .install(&entry_v1, &skills_dir, &lock_path)
+            .await
+            .unwrap();
+        let fixture = skill_hub_fixture(Arc::new(agent)).await;
+        let client = test_client();
+        let url = format!("{}/api/skills/hub/update-one", fixture.base);
+        let response = client
+            .post(&url)
+            .bearer_auth("dashboard-token")
+            .json(&json!({
+                "name": "test-skill",
+                "source": "github",
+                "index_url": format!("{base}/index.json"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.unwrap();
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["updated"], json!(true));
+        assert_eq!(payload["name"], json!("test-skill"));
+        assert_eq!(payload["version"], json!("2.0.0"));
+
+        let installed = skills_dir.join("hub/test-skill/SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            skill_body_v2,
+            "the update replaced the installed bundle"
+        );
+        let lock = hermes_ecosystem::SkillLockFile::load(&lock_path).unwrap();
+        assert_eq!(
+            lock.get("test-skill").map(|entry| entry.version.as_str()),
+            Some("2.0.0")
+        );
+    }
+
+    #[test]
+    fn skill_listing_maps_hub_folders_to_recorded_lock_names() {
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path(), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let skills = home.skills_dir();
+        for folder in ["field-notes", "one/notes", "two/diary", "mine"] {
+            std::fs::create_dir_all(skills.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(skills.join(".hub")).unwrap();
+        std::fs::write(
+            skills.join(".hub").join("lock.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "installed": {
+                    "field-notes": {"install_path": "field-notes"},
+                    "notes": {"install_path": "one/notes"},
+                    "diary": {"install_path": "two/diary"},
+                    "gone": {"install_path": "gone"},
+                    "bad": {"install_path": "../bad"},
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager = hermes_skills::SkillManager::new(&home, Vec::new());
+        let names = hub_lock_names(&manager);
+        assert_eq!(
+            names.get(&std::fs::canonicalize(skills.join("field-notes")).unwrap()),
+            Some(&"field-notes".to_owned())
+        );
+        assert_eq!(
+            names.get(&std::fs::canonicalize(skills.join("one/notes")).unwrap()),
+            Some(&"notes".to_owned())
+        );
+        assert_eq!(
+            names.get(&std::fs::canonicalize(skills.join("two/diary")).unwrap()),
+            Some(&"diary".to_owned())
+        );
+        assert!(!names.contains_key(&std::fs::canonicalize(skills.join("mine")).unwrap()));
     }
 }

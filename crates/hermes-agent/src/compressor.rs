@@ -4762,10 +4762,11 @@ fn push_rendered_transcript_entry(
     }
 }
 
-/// Serialize one selected row into the record shape the typed summarizer input reads.
+/// Serialize one selected row into the record shape the chunked typed summarizer input reads.
 ///
-/// The record carries the row's role label, its bounded and redacted text, and
-/// the chronology label the text transcript gives it.
+/// The record carries the row's role label, its bounded redacted text, and the
+/// chronology label the text transcript gives it so each chunk's typed turns
+/// stay within the chunk budget.
 fn typed_summary_record(
     message: &Message,
     position: usize,
@@ -4785,7 +4786,15 @@ fn typed_summary_record(
             } else {
                 labelled(body)
             };
-            render_transcript_entry_content("[USER]", &body, &[], &[], None, secrets)
+            render_transcript_entry_content_with_bound(
+                "[USER]",
+                &body,
+                &[],
+                &[],
+                None,
+                secrets,
+                true,
+            )
         }
         Role::Tool => {
             let body = tool_result_with_outcome(
@@ -4799,11 +4808,19 @@ fn typed_summary_record(
             } else {
                 format!("[TOOL RESULT {label}]")
             };
-            render_transcript_entry_content(&tag, &body, &[], &[], None, secrets)
+            render_transcript_entry_content_with_bound(&tag, &body, &[], &[], None, secrets, true)
         }
         _ => {
             let body = labelled(message.content.clone());
-            render_transcript_entry_content("[ASSISTANT]", &body, &[], &[], None, secrets)
+            render_transcript_entry_content_with_bound(
+                "[ASSISTANT]",
+                &body,
+                &[],
+                &[],
+                None,
+                secrets,
+                true,
+            )
         }
     };
     record.trim_end_matches('\n').to_owned()
@@ -4812,9 +4829,10 @@ fn typed_summary_record(
 /// Role-typed turns for the rows one chunk holds.
 ///
 /// Every tail mode sends them: a user row keeps the user role only when a
-/// person typed it, tool output and synthetic rows arrive as assistant text,
-/// and a cut record stays text so the chunk bound holds. `render_args` gives
-/// the tool-call arguments in the form the request sends.
+/// person typed it, and tool output and synthetic rows arrive as assistant
+/// text. Cut assistant records keep structured calls, with prose and arguments
+/// bounded to the chunk. `render_args` gives the tool-call arguments in the
+/// form the request sends.
 fn typed_chunk_messages(
     selected: &[SummaryRow<'_>],
     chunk: &TranscriptChunk,
@@ -5798,7 +5816,31 @@ fn render_transcript_entry_content(
     result_label: Option<&str>,
     secrets: Option<&SecretScope>,
 ) -> String {
-    let mut body = redact_bounded_transcript_content(content, secrets);
+    render_transcript_entry_content_with_bound(
+        label,
+        content,
+        calls,
+        call_numbers,
+        result_label,
+        secrets,
+        true,
+    )
+}
+
+fn render_transcript_entry_content_with_bound(
+    label: &str,
+    content: &str,
+    calls: &[ToolCall],
+    call_numbers: &[Option<usize>],
+    result_label: Option<&str>,
+    secrets: Option<&SecretScope>,
+    bounded: bool,
+) -> String {
+    let mut body = if bounded {
+        redact_bounded_transcript_content(content, secrets)
+    } else {
+        Redactor::redact_text(&prepare_redaction_sample(content), secrets)
+    };
     if let Some(label) = result_label {
         let mut labelled =
             String::with_capacity(label.len().saturating_add(body.len()).saturating_add(16));

@@ -12,9 +12,7 @@ use std::time::{Duration, SystemTime};
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, ToolCall};
 use hermes_security::{PathPolicy, Redactor, Sha256Writer, strip_windows_verbatim_drive};
-use hermes_terminal::{
-    build_clean_env, kill_optional_process_group, sanitize_inherited_path, wait_and_cleanup_group,
-};
+use hermes_terminal::{build_clean_env, kill_optional_process_group, sanitize_inherited_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,6 +125,7 @@ pub enum HookDecision {
 pub struct ShellHookInterceptor {
     hooks: Vec<ShellHookConfig>,
     workspace_root: PathBuf,
+    launch_root: PathBuf,
     secrets: Arc<SecretScope>,
 }
 
@@ -148,11 +147,25 @@ impl ShellHookInterceptor {
         }
         let workspace_root = workspace_root.into();
         validate_workspace_root(&workspace_root)?;
+        let launch_root = std::env::current_dir().map_err(|error| {
+            HermesError::Validation(format!(
+                "shell hook launch folder is unavailable: {}",
+                error.kind()
+            ))
+        })?;
+        validate_workspace_root(&launch_root)?;
         Ok(Self {
             hooks,
             workspace_root,
+            launch_root,
             secrets,
         })
+    }
+
+    #[cfg(test)]
+    fn with_launch_root(mut self, launch_root: PathBuf) -> Self {
+        self.launch_root = launch_root;
+        self
     }
 
     /// Evaluate every hook subscribed to `event` in configuration order.
@@ -205,9 +218,9 @@ impl ShellHookInterceptor {
         let Some(payload) = self.redacted_payload(event, call, session_id)? else {
             return Ok(Self::failure(config, event, "stdin_limit"));
         };
-        // Pin the directory after validation so the hook cannot follow a
-        // symlink that replaces the workspace root between check and spawn.
-        let pinned_root = pin_workspace_root(&self.workspace_root)?;
+        // The approved command runs in the folder the operator launched from.
+        // The session workspace travels separately in the payload and clean env.
+        let pinned_root = pin_workspace_root(&self.launch_root)?;
         // The approval covers the script bytes the operator consented to. A
         // content-pinned hook re-hashes the file that actually runs here, so
         // an edit, update, or pull after consent never reaches the spawn.
@@ -215,15 +228,20 @@ impl ShellHookInterceptor {
         let (program, args) = config.command.split_first().ok_or_else(|| {
             HermesError::Validation("shell hook command argv must not be empty".to_owned())
         })?;
+        let mut environment = clean_environment();
+        let _ = environment.insert(
+            "HERMES_TERMINAL_CWD".to_owned(),
+            self.workspace_root.to_string_lossy().into_owned(),
+        );
         let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(pinned_root.root())
             .env_clear()
-            .envs(clean_environment())
+            .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
@@ -246,8 +264,12 @@ impl ShellHookInterceptor {
             return Err(error);
         }
         let mut guard = HookProcessGuard::new(child.id());
-        let pipes = child.stdin.take().zip(child.stdout.take());
-        let Some((stdin, stdout)) = pipes else {
+        let pipes = child
+            .stdin
+            .take()
+            .zip(child.stdout.take())
+            .zip(child.stderr.take());
+        let Some(((stdin, stdout), stderr)) = pipes else {
             terminate_child(&mut child, &mut guard).await;
             return Ok(Self::failure(config, event, "pipes"));
         };
@@ -259,17 +281,16 @@ impl ShellHookInterceptor {
                 &mut guard,
                 stdin,
                 stdout,
+                stderr,
                 &payload,
                 max_output_bytes,
             ),
         )
         .await;
 
-        let (status, output) = match execution {
-            Ok(Ok(DriveOutcome::Completed(status, output))) => (status, output),
-            Ok(Ok(DriveOutcome::OutputLimitExceeded)) => {
-                terminate_child(&mut child, &mut guard).await;
-                return Ok(Self::failure(config, event, "output_limit"));
+        let (status, output, stdout_cut) = match execution {
+            Ok(Ok(DriveOutcome::Completed(status, output, stdout_cut))) => {
+                (status, output, stdout_cut)
             }
             Ok(Err(_)) => {
                 terminate_child(&mut child, &mut guard).await;
@@ -288,6 +309,15 @@ impl ShellHookInterceptor {
         }
         if !status.success() {
             return Ok(Self::failure(config, event, "exit_status"));
+        }
+        if stdout_cut
+            && event == HookEvent::BeforeTool
+            && output.trim_start().starts_with('{')
+            && serde_json::from_str::<Value>(output.trim()).is_err()
+        {
+            return Ok(HookDecision::Block {
+                reason: "shell hook answer exceeded its bounded output".to_owned(),
+            });
         }
         Ok(self.parse_success(config, event, &output))
     }
@@ -330,6 +360,8 @@ impl ShellHookInterceptor {
         let mut payload = json!({
             "event": event.as_str(),
             "session_id": session_id.as_str(),
+            "cwd": self.launch_root,
+            "extra": {"terminal_cwd": self.workspace_root},
             "tool": call.name,
             "arguments": call.arguments,
         });
@@ -1070,10 +1102,6 @@ impl HookProcessGuard {
         Self { pgid }
     }
 
-    const fn pgid(&self) -> Option<u32> {
-        self.pgid
-    }
-
     fn kill_now(&mut self) {
         kill_optional_process_group(self.pgid.take());
     }
@@ -1090,8 +1118,30 @@ impl Drop for HookProcessGuard {
 }
 
 enum DriveOutcome {
-    Completed(ExitStatus, Vec<u8>),
-    OutputLimitExceeded,
+    Completed(ExitStatus, Vec<u8>, bool),
+}
+
+async fn drain_bounded<R>(
+    mut reader: R,
+    output: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut output = match output.lock() {
+            Ok(output) => output,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let room = limit.saturating_sub(output.len());
+        output.extend_from_slice(&chunk[..room.min(count)]);
+    }
 }
 
 async fn drive_child(
@@ -1099,12 +1149,16 @@ async fn drive_child(
     guard: &mut HookProcessGuard,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    stderr: tokio::process::ChildStderr,
     payload: &[u8],
     max_output_bytes: usize,
 ) -> std::io::Result<DriveOutcome> {
-    let write_stdin = async {
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let body = payload.to_vec();
+    let write_stdin = tokio::spawn(async move {
         let mut stdin = stdin;
-        let write_result = stdin.write_all(payload).await;
+        let write_result = stdin.write_all(&body).await;
         let shutdown_result = stdin.shutdown().await;
         drop(stdin);
         match write_result.and(shutdown_result) {
@@ -1112,25 +1166,41 @@ async fn drive_child(
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
             Err(error) => Err(error),
         }
+    });
+    let mut read_stdout = Box::pin(drain_bounded(stdout, Arc::clone(&output), max_output_bytes));
+    let mut read_stderr = Box::pin(drain_bounded(stderr, stderr_output, max_output_bytes));
+    let mut readers = Box::pin(async {
+        tokio::try_join!(&mut read_stdout, &mut read_stderr)?;
+        std::io::Result::Ok(())
+    });
+    let status = tokio::select! {
+        status = child.wait() => {
+            let status = status?;
+            if let Ok(result) = tokio::time::timeout(REAP_GRACE, &mut readers).await {
+                result?;
+            }
+            status
+        }
+        result = &mut readers => {
+            result?;
+            child.wait().await?
+        }
     };
-    let read_stdout = async {
-        let read_limit = u64::try_from(max_output_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-        let mut bounded_stdout = stdout.take(read_limit);
-        let mut output = Vec::new();
-        let read_result = bounded_stdout.read_to_end(&mut output).await;
-        drop(bounded_stdout);
-        read_result.map(|_| output)
-    };
-    let (stdin_result, stdout_result) = tokio::join!(write_stdin, read_stdout);
-    let output = stdout_result?;
-    if output.len() > max_output_bytes {
-        return Ok(DriveOutcome::OutputLimitExceeded);
+    if !write_stdin.is_finished() {
+        write_stdin.abort();
     }
-    stdin_result?;
-    let pgid = guard.pgid();
-    let status = wait_and_cleanup_group(child, pgid, || guard.disarm()).await?;
+    match write_stdin.await {
+        Ok(result) => result?,
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(std::io::Error::other(error)),
+    }
     guard.disarm();
-    Ok(DriveOutcome::Completed(status, output))
+    let output = match output.lock() {
+        Ok(output) => output.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let stdout_cut = output.len() >= max_output_bytes;
+    Ok(DriveOutcome::Completed(status, output, stdout_cut))
 }
 
 async fn terminate_child(child: &mut Child, guard: &mut HookProcessGuard) {
@@ -1384,7 +1454,9 @@ mod tests {
         config: ShellHookConfig,
         secrets: Arc<SecretScope>,
     ) -> ShellHookInterceptor {
-        ShellHookInterceptor::new(vec![config], directory.path(), secrets).unwrap()
+        ShellHookInterceptor::new(vec![config], directory.path(), secrets)
+            .unwrap()
+            .with_launch_root(directory.path().to_owned())
     }
 
     fn call(arguments: Value) -> ToolCall {
@@ -1888,7 +1960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn normal_exit_and_outer_cancel_clean_up_grandchild_processes() {
+    async fn normal_exit_preserves_helpers_but_outer_cancel_cleans_up_grandchildren() {
         let directory = tempfile::tempdir().unwrap();
         let hook = interceptor(
             &directory,
@@ -1906,7 +1978,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decision, HookDecision::Allow);
-        assert_pid_terminated(&directory.path().join("grandchild.pid")).await;
+        let pid = fs::read_to_string(directory.path().join("grandchild.pid")).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(alive, "a successful hook's detached helper must survive");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.trim()])
+            .status();
 
         let cancel_hook = Arc::new(interceptor(
             &directory,
@@ -1943,6 +2023,34 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_pid_terminated(&pid_file).await;
+    }
+
+    #[tokio::test]
+    async fn own_exit_does_not_wait_for_a_helpers_inherited_pipes() {
+        let directory = tempfile::tempdir().unwrap();
+        let hook = interceptor(
+            &directory,
+            config("sleep 30 & echo $! > helper.pid; printf '{\"decision\":\"allow\"}'"),
+            Arc::new(SecretScope::in_memory()),
+        );
+        let started = std::time::Instant::now();
+        let decision = tokio::time::timeout(
+            Duration::from_secs(6),
+            hook.evaluate(
+                HookEvent::BeforeTool,
+                &call(json!({})),
+                &SessionId::generate(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let pid = fs::read_to_string(directory.path().join("helper.pid")).unwrap();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.trim()])
+            .status();
     }
 
     #[test]

@@ -830,6 +830,7 @@ dependencies = [
  "hermes-terminal",
  "hermes-tools",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml_ng",

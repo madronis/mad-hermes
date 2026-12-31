@@ -1467,8 +1467,15 @@ impl SkillManager {
             let destination = home_root.join(&category).join(&fm.name);
             if let Ok(metadata) = std::fs::symlink_metadata(&destination) {
                 let empty = metadata.is_dir()
-                    && std::fs::read_dir(&destination)
-                        .is_ok_and(|mut entries| entries.next().is_none());
+                    && std::fs::read_dir(&destination).is_ok_and(|mut entries| {
+                        entries.all(|entry| {
+                            entry.is_ok_and(|entry| {
+                                let name = entry.file_name();
+                                let name = name.to_string_lossy();
+                                name == ".SKILL.md.tmp" || name.starts_with(".SKILL.md.tmp.")
+                            })
+                        })
+                    });
                 if !empty {
                     return Err(HermesError::from(SkillError::Conflict(format!(
                         "Cannot create skill '{}': {} already exists (not an empty directory, or \

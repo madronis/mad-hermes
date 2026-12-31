@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
 use hermes_security::{OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path};
 use hermes_tools::{Tool, ToolContext, ToolResult};
 use serde_json::{Value, json};
@@ -26,15 +26,22 @@ use crate::generation::{
 };
 use crate::http::{truncate_chars, validate_media_endpoint};
 use crate::process::read_open_file_bounded;
-use crate::stt::{CommandSttProvider, OpenAiSttProvider, SttProvider, SttRequest, SttResponse};
+use crate::stt::{
+    CommandSttProvider, OpenAiSttProvider, SttProvider, SttRequest, SttResponse, TinyAsrProvider,
+    find_ffmpeg_binary, tinyasr_second_opinion,
+};
 use crate::tts::{
     CommandTtsProvider, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL,
     GEMINI_DEFAULT_TTS_MODEL, GEMINI_DEFAULT_TTS_VOICE, GeminiTtsProvider, OpenAiTtsProvider,
-    TtsProvider, TtsRequest, TtsResponse,
+    TtsProvider, TtsRequest, TtsResponse, join_paced_clips, pace_edge_audio,
+    synthesize_paced_sentences,
 };
 use crate::video_controls::{
     GenerationModality, ReferenceInputs, VideoJobSettings, ensure_text_resolution,
     normalize_video_family, validate_video_job, video_family,
+};
+use crate::voice::{
+    DEFAULT_TTS_CHUNK_CHARS, VoiceModeController, empty_transcript_notice, split_tts_sentences,
 };
 
 /// Maximum bytes of a transcript exposed in one tool result.
@@ -193,6 +200,18 @@ fn optional_f64(args: &Value, key: &str) -> HermesResult<Option<f64>> {
     }
 }
 
+/// Read an optional boolean argument.
+///
+/// A missing key or JSON null means omitted. Any other present value must be a
+/// boolean, so an explicit argument can never be read as something else.
+fn optional_flag(args: &Value, key: &str) -> HermesResult<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_arguments(format!("'{key}' must be a boolean"))),
+    }
+}
+
 /// Build a stable argument-validation error.
 fn invalid_arguments(message: impl std::fmt::Display) -> HermesError {
     HermesError::Tool(format!("invalid tool arguments: {message}"))
@@ -305,7 +324,7 @@ fn tool_success(metadata: Value) -> ToolResult {
     tool_result(metadata, false)
 }
 
-/// Remote TTS backend selected by [`SpeakTool`].
+/// TTS runtime selected by [`SpeakTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtsBackend {
     /// OpenAI-compatible `/v1/audio/speech` endpoint.
@@ -314,6 +333,27 @@ pub enum TtsBackend {
     ElevenLabs,
     /// Gemini `generateContent` speech endpoint.
     Gemini,
+    /// Edge TTS through an argv-only `edge-tts` command.
+    Edge,
+}
+
+/// Default Edge TTS command and voice.
+const EDGE_TTS_PROGRAM: &str = "edge-tts";
+const EDGE_TTS_VOICE: &str = "en-US-AvaNeural";
+
+/// Default Edge TTS argv template: the command writes the clip to `{output}`.
+fn edge_tts_args() -> Vec<String> {
+    [
+        "--text",
+        "{text}",
+        "--voice",
+        "{voice}",
+        "--write-media",
+        "{output}",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// The text the listener actually heard, recorded by the voice playback
@@ -365,6 +405,8 @@ pub struct SpeakTool {
     model: String,
     voice: String,
     format: AudioFormat,
+    command_program: String,
+    command_args: Vec<String>,
     allow_loopback: bool,
     /// What the listener actually heard, recorded by the voice playback
     /// pipeline when it plays spoken audio. Empty until a sink records: this
@@ -376,6 +418,12 @@ pub struct SpeakTool {
     /// superseded by [`SpeakTool::playback_history`] the moment a sink
     /// records a played line.
     last_synthesized: Arc<std::sync::Mutex<Option<String>>>,
+    /// The live voice session, when one is attached. It synthesizes each
+    /// sentence of an Edge reply itself.
+    voice_controller: Option<Arc<std::sync::Mutex<VoiceModeController>>>,
+    /// The ffmpeg pinned to decode a compressed Edge clip for pacing. Without
+    /// one the decoder is located at each run.
+    ffmpeg: Option<PathBuf>,
 }
 
 impl SpeakTool {
@@ -389,9 +437,13 @@ impl SpeakTool {
             model: "tts-1".to_owned(),
             voice: "alloy".to_owned(),
             format: AudioFormat::Mp3,
+            command_program: EDGE_TTS_PROGRAM.to_owned(),
+            command_args: edge_tts_args(),
             allow_loopback: false,
             playback_history: PlaybackHistory::default(),
             last_synthesized: Arc::new(std::sync::Mutex::new(None)),
+            voice_controller: None,
+            ffmpeg: None,
         }
     }
 
@@ -405,9 +457,13 @@ impl SpeakTool {
             model: "eleven_multilingual_v2".to_owned(),
             voice: "21m00Tcm4TlvDq8ikWAM".to_owned(),
             format: AudioFormat::Mp3,
+            command_program: EDGE_TTS_PROGRAM.to_owned(),
+            command_args: edge_tts_args(),
             allow_loopback: false,
             playback_history: PlaybackHistory::default(),
             last_synthesized: Arc::new(std::sync::Mutex::new(None)),
+            voice_controller: None,
+            ffmpeg: None,
         }
     }
 
@@ -421,10 +477,67 @@ impl SpeakTool {
             model: GEMINI_DEFAULT_TTS_MODEL.to_owned(),
             voice: GEMINI_DEFAULT_TTS_VOICE.to_owned(),
             format: AudioFormat::Wav,
+            command_program: EDGE_TTS_PROGRAM.to_owned(),
+            command_args: edge_tts_args(),
             allow_loopback: false,
             playback_history: PlaybackHistory::default(),
             last_synthesized: Arc::new(std::sync::Mutex::new(None)),
+            voice_controller: None,
+            ffmpeg: None,
         }
+    }
+
+    /// Build an Edge TTS-backed synthesis tool.
+    ///
+    /// The command writes the clip to `{output}`. Its emitted codec must match
+    /// [`SpeakTool::with_format`]. A reply is synthesized one sentence at a
+    /// time and every clip is paced: a WAV or raw PCM16 clip as it is, and a
+    /// compressed clip, such as the MP3 `edge-tts` writes, decoded through
+    /// ffmpeg into a paced WAV when ffmpeg is available.
+    #[must_use]
+    pub fn edge() -> Self {
+        Self {
+            backend: TtsBackend::Edge,
+            base_url: String::new(),
+            api_key_env: String::new(),
+            model: "edge-tts".to_owned(),
+            voice: EDGE_TTS_VOICE.to_owned(),
+            format: AudioFormat::Mp3,
+            command_program: EDGE_TTS_PROGRAM.to_owned(),
+            command_args: edge_tts_args(),
+            allow_loopback: false,
+            playback_history: PlaybackHistory::default(),
+            last_synthesized: Arc::new(std::sync::Mutex::new(None)),
+            voice_controller: None,
+            ffmpeg: None,
+        }
+    }
+
+    /// Override the command program and argv template used by the Edge backend.
+    ///
+    /// Placeholders are substituted literally, and the command never runs
+    /// through a shell.
+    #[must_use]
+    pub fn with_command(mut self, program: impl Into<String>, args: Vec<String>) -> Self {
+        self.command_program = program.into();
+        self.command_args = args;
+        self
+    }
+
+    /// Pin the ffmpeg that decodes a compressed Edge clip for pacing.
+    ///
+    /// Without a pin the decoder is located through [`find_ffmpeg_binary`] at
+    /// each run.
+    #[must_use]
+    pub fn with_ffmpeg(mut self, ffmpeg: Option<PathBuf>) -> Self {
+        self.ffmpeg = ffmpeg;
+        self
+    }
+
+    /// The ffmpeg one run decodes a compressed Edge clip through: the pinned
+    /// decoder, else whatever [`find_ffmpeg_binary`] locates.
+    fn decoder(&self) -> Option<PathBuf> {
+        self.ffmpeg.clone().or_else(find_ffmpeg_binary)
     }
 
     /// Share the voice playback pipeline's record of played audio.
@@ -438,6 +551,105 @@ impl SpeakTool {
     pub fn with_playback_history(mut self, playback_history: PlaybackHistory) -> Self {
         self.playback_history = playback_history;
         self
+    }
+
+    /// Attach the live voice session that multi-sentence Edge replies are
+    /// synthesized through.
+    ///
+    /// The session synthesizes each sentence of an Edge reply itself and paces
+    /// every clip, and its record of played audio becomes this tool's
+    /// continuity hint, as it would through [`SpeakTool::with_playback_history`].
+    #[must_use]
+    pub fn with_voice_controller(
+        mut self,
+        controller: Arc<std::sync::Mutex<VoiceModeController>>,
+    ) -> Self {
+        let played = match controller.lock() {
+            Ok(guard) => guard.playback_history().clone(),
+            Err(poisoned) => poisoned.into_inner().playback_history().clone(),
+        };
+        self.playback_history = played;
+        self.voice_controller = Some(controller);
+        self
+    }
+
+    /// The attached voice session, copied out from under its lock.
+    ///
+    /// Synthesis awaits the network, and holding the session across that wait
+    /// would keep a live voice loop from answering. The copy shares the played
+    /// history, which is all synthesis reads from the session.
+    fn attached_session(&self) -> Option<VoiceModeController> {
+        let controller = self.voice_controller.as_ref()?;
+        Some(match controller.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        })
+    }
+
+    /// Sentence clips of one Edge utterance, synthesized by the attached
+    /// voice session when there is one and by this tool otherwise.
+    async fn synthesize_sentences(
+        &self,
+        chunks: &[String],
+        request: &TtsRequest,
+        provider: &dyn TtsProvider,
+        previous_text: &str,
+        ffmpeg: Option<&Path>,
+    ) -> HermesResult<Vec<TtsResponse>> {
+        if let Some(session) = self.attached_session() {
+            session
+                .synthesize_speech(
+                    chunks,
+                    provider,
+                    request.voice.as_deref(),
+                    request.model.as_deref(),
+                    request.format,
+                    ffmpeg,
+                )
+                .await
+        } else {
+            synthesize_paced_sentences(chunks, request, provider, previous_text, ffmpeg).await
+        }
+    }
+
+    /// Synthesize one Edge utterance as sentence clips, paced and joined.
+    ///
+    /// Edge lays long silence around every clip it synthesizes alone. A reply
+    /// is therefore synthesized a sentence at a time, each clip is paced, and
+    /// the clips are joined, so the reply keeps a short pause at every sentence
+    /// join instead of standing still there. Only a format this host can pace
+    /// is split, since clips that stay compressed cannot be joined: the
+    /// utterance is then synthesized whole, as every other backend does.
+    async fn synthesize_edge(
+        &self,
+        request: &TtsRequest,
+        provider: &dyn TtsProvider,
+        previous_text: &str,
+        ffmpeg: Option<&Path>,
+    ) -> HermesResult<TtsResponse> {
+        // The whole utterance keeps the one-request bounds it always had.
+        request.validate()?;
+        let chunks = split_tts_sentences(&request.text, DEFAULT_TTS_CHUNK_CHARS);
+        let paceable =
+            matches!(request.format, AudioFormat::Wav | AudioFormat::Pcm16) || ffmpeg.is_some();
+        if !paceable || chunks.len() < 2 {
+            let response = provider
+                .synthesize_with_previous(request, previous_text)
+                .await?;
+            return Ok(pace_edge_audio(response, ffmpeg).await);
+        }
+        let clips = self
+            .synthesize_sentences(&chunks, request, provider, previous_text, ffmpeg)
+            .await?;
+        if let Some(joined) = join_paced_clips(&clips) {
+            return Ok(joined);
+        }
+        // A clip that stayed compressed, because its decode failed, cannot be
+        // joined to the others: the utterance is synthesized whole instead.
+        let response = provider
+            .synthesize_with_previous(request, previous_text)
+            .await?;
+        Ok(pace_edge_audio(response, ffmpeg).await)
     }
 
     /// The continuity hint for the next synthesis.
@@ -515,15 +727,21 @@ impl SpeakTool {
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
-        self.run_with_safety_policy(args, context, &context.safety_policy())
+        let ffmpeg = self.decoder();
+        self.speak_with(args, context, &context.safety_policy(), ffmpeg.as_deref())
             .await
     }
 
-    async fn run_with_safety_policy(
+    /// The part of [`Tool::execute`] that needs only the media context.
+    ///
+    /// `ffmpeg` decodes a compressed Edge clip so that it can be paced; without
+    /// one such a clip is kept as it is.
+    async fn speak_with(
         &self,
         args: Value,
         context: &MediaToolContext<'_>,
         safety_policy: &OutboundSafetyPolicy,
+        ffmpeg: Option<&Path>,
     ) -> HermesResult<ToolResult> {
         let text = required_string(&args, "text")?;
         let path = required_string(&args, "path")?;
@@ -551,8 +769,14 @@ impl SpeakTool {
         // through `PlaybackHistory`, and only when nothing has been played
         // yet does this tool fall back to the utterance it last synthesized.
         // It is a hint, never spoken, and backends without one ignore it.
-        let previous_text = self.previous_utterance();
-        let api_key = resolve_secret(context, &self.api_key_env)?;
+        let previous_text = self.previous_utterance().unwrap_or_default();
+        // A local command runtime carries no API key, unlike the remote
+        // providers that share this tool.
+        let api_key = if self.backend == TtsBackend::Edge {
+            Zeroizing::new(String::new())
+        } else {
+            resolve_secret(context, &self.api_key_env)?
+        };
         let provider: Box<dyn TtsProvider> = match self.backend {
             TtsBackend::OpenAi => Box::new(if self.allow_loopback {
                 OpenAiTtsProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
@@ -569,10 +793,26 @@ impl SpeakTool {
             } else {
                 GeminiTtsProvider::new(api_key.as_str(), &self.base_url)?
             }),
+            TtsBackend::Edge => Box::new(
+                CommandTtsProvider::new(
+                    self.command_program.clone(),
+                    self.command_args.clone(),
+                    format,
+                )
+                .with_provider_name("edge"),
+            ),
         };
-        let response: TtsResponse = provider
-            .synthesize_with_previous(&request, previous_text.as_deref().unwrap_or_default())
-            .await?;
+        let response = match self.backend {
+            TtsBackend::Edge => {
+                self.synthesize_edge(&request, provider.as_ref(), &previous_text, ffmpeg)
+                    .await?
+            }
+            TtsBackend::OpenAi | TtsBackend::ElevenLabs | TtsBackend::Gemini => {
+                provider
+                    .synthesize_with_previous(&request, &previous_text)
+                    .await?
+            }
+        };
         self.remember_utterance(&request.text);
         ensure_audio_size(response.audio.len())?;
         let path_policy = context.path_policy.clone();
@@ -651,9 +891,22 @@ impl Tool for SpeakTool {
         let safety_policy =
             media_safety_policy(context.path_policy.root(), Some(context.hermes_home.root()));
         let media_context = MediaToolContext::from(context);
-        self.run_with_safety_policy(args, &media_context, &safety_policy)
+        let ffmpeg = self.decoder();
+        self.speak_with(args, &media_context, &safety_policy, ffmpeg.as_deref())
             .await
     }
+}
+
+/// Which local engine answers a transcript the configured engine left empty.
+#[derive(Debug, Clone)]
+enum TinyAsrFallback {
+    /// The TinyASR engine installed for the session home, consulted without
+    /// downloading anything.
+    Installed,
+    /// Exactly this engine.
+    Engine(Box<TinyAsrProvider>),
+    /// No second opinion is asked.
+    Disabled,
 }
 
 /// `transcribe` tool: transcribe a workspace audio file.
@@ -663,10 +916,19 @@ pub struct TranscribeTool {
     api_key_env: String,
     model: String,
     allow_loopback: bool,
+    /// Which TinyASR engine gives an empty transcript a second opinion.
+    tinyasr_fallback: TinyAsrFallback,
+    /// The live voice session a voice note is committed to, when one is
+    /// attached.
+    voice_controller: Option<Arc<std::sync::Mutex<VoiceModeController>>>,
 }
 
 impl TranscribeTool {
     /// Build an OpenAI Whisper-backed transcription tool.
+    ///
+    /// A transcript the configured engine leaves empty is offered to the
+    /// TinyASR engine already installed for the session home, without
+    /// downloading anything; see [`TranscribeTool::without_tinyasr_fallback`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -674,6 +936,8 @@ impl TranscribeTool {
             api_key_env: "OPENAI_API_KEY".to_owned(),
             model: "whisper-1".to_owned(),
             allow_loopback: false,
+            tinyasr_fallback: TinyAsrFallback::Installed,
+            voice_controller: None,
         }
     }
 
@@ -699,21 +963,108 @@ impl TranscribeTool {
         self
     }
 
+    /// Consult exactly this TinyASR engine when the configured engine returns
+    /// no words. The fallback runs through a downloads-off preview.
+    #[must_use]
+    pub fn with_tinyasr_fallback(mut self, tinyasr: TinyAsrProvider) -> Self {
+        self.tinyasr_fallback = TinyAsrFallback::Engine(Box::new(tinyasr));
+        self
+    }
+
+    /// Never ask a second engine about an empty transcript.
+    #[must_use]
+    pub fn without_tinyasr_fallback(mut self) -> Self {
+        self.tinyasr_fallback = TinyAsrFallback::Disabled;
+        self
+    }
+
+    /// Attach the live voice session that voice notes are committed to.
+    #[must_use]
+    pub fn with_voice_controller(
+        mut self,
+        controller: Arc<std::sync::Mutex<VoiceModeController>>,
+    ) -> Self {
+        self.voice_controller = Some(controller);
+        self
+    }
+
     /// Execute transcription with an explicit media context.
     pub async fn run(
         &self,
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
-        self.run_with_safety_policy(args, context, &context.safety_policy())
-            .await
+        self.transcribe_with(
+            args,
+            context,
+            &context.safety_policy(),
+            None,
+            TinyAsrProvider::installed_for,
+        )
+        .await
     }
 
-    async fn run_with_safety_policy(
+    /// Transcribe a voice note and commit it to the shared voice session.
+    ///
+    /// The saved recording is passed to
+    /// [`VoiceModeController::accept_voice_note`] even when no words came
+    /// back, so the session surfaces the recording name instead of silently
+    /// dropping the note. The session is locked for that commit alone:
+    /// transcription awaits the network, and a session held across that wait
+    /// would keep a live voice loop from answering.
+    pub async fn run_voice_note(
         &self,
         args: Value,
         context: &MediaToolContext<'_>,
         safety_policy: &OutboundSafetyPolicy,
+        home: Option<&HermesHome>,
+        controller: &Arc<std::sync::Mutex<VoiceModeController>>,
+    ) -> HermesResult<ToolResult> {
+        let result = self
+            .transcribe_with(
+                args,
+                context,
+                safety_policy,
+                home,
+                TinyAsrProvider::installed_for,
+            )
+            .await?;
+        let mut session = match controller.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        commit_voice_note(&mut session, result)
+    }
+
+    /// The engine this tool asks about an empty transcript, if any.
+    ///
+    /// `installed` locates the engine already installed for one home, and is
+    /// asked about the session home. Without a session home the process
+    /// default home is asked instead, so a tool run outside a session still
+    /// finds an engine the operator installed.
+    fn second_opinion(
+        &self,
+        home: Option<&HermesHome>,
+        installed: impl FnOnce(&HermesHome) -> Option<TinyAsrProvider>,
+    ) -> Option<TinyAsrProvider> {
+        match &self.tinyasr_fallback {
+            TinyAsrFallback::Installed => home
+                .cloned()
+                .or_else(|| HermesHome::resolve(None, None).ok())
+                .as_ref()
+                .and_then(installed),
+            TinyAsrFallback::Engine(provider) => Some((**provider).clone()),
+            TinyAsrFallback::Disabled => None,
+        }
+    }
+
+    async fn transcribe_with(
+        &self,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety_policy: &OutboundSafetyPolicy,
+        home: Option<&HermesHome>,
+        installed: impl FnOnce(&HermesHome) -> Option<TinyAsrProvider>,
     ) -> HermesResult<ToolResult> {
         let path = required_string(&args, "path")?;
         check_raw_path(Path::new(&path)).map_err(media_path_security_error)?;
@@ -754,9 +1105,21 @@ impl TranscribeTool {
         } else {
             OpenAiSttProvider::new(api_key.as_str(), &self.base_url)?
         });
-        let response: SttResponse = provider.transcribe(&request).await?;
+        let mut response: SttResponse = provider.transcribe(&request).await?;
+        if response.text.trim().is_empty()
+            && let Some(recovered) = tinyasr_second_opinion(
+                &request,
+                &response,
+                self.second_opinion(home, installed).as_ref(),
+            )
+            .await
+        {
+            response = recovered;
+        }
         let transcript = redact_for_tool(&response.text, context);
         let transcript = truncate_transcript(&transcript);
+        let no_speech = transcript.trim().is_empty();
+        let notice = no_speech.then(|| empty_transcript_notice(Some(&target)));
         let relative_path = workspace_relative_path(&target, context.path_policy.root());
         let language = response
             .language
@@ -771,9 +1134,78 @@ impl TranscribeTool {
             "path": relative_path,
             "format": format.as_str(),
             "bytes": request.audio.len(),
+            "no_speech": no_speech,
+            "notice": notice,
         });
         Ok(tool_success(metadata))
     }
+
+    /// The part of [`Tool::execute`] that needs only the media context.
+    ///
+    /// A `voice_note` transcription goes through [`Self::run_voice_note`],
+    /// which commits it to the attached voice session through
+    /// [`VoiceModeController::accept_voice_note`]. Without a session the note
+    /// is returned uncommitted.
+    async fn transcribe_in(
+        &self,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety_policy: &OutboundSafetyPolicy,
+        home: Option<&HermesHome>,
+        installed: impl FnOnce(&HermesHome) -> Option<TinyAsrProvider>,
+    ) -> HermesResult<ToolResult> {
+        let voice_note = optional_flag(&args, "voice_note")?;
+        if voice_note && let Some(controller) = self.voice_controller.as_ref() {
+            return self
+                .run_voice_note(args, context, safety_policy, home, controller)
+                .await;
+        }
+        let result = self
+            .transcribe_with(args, context, safety_policy, home, installed)
+            .await?;
+        Ok(if voice_note {
+            uncommitted_voice_note(result)
+        } else {
+            result
+        })
+    }
+}
+
+/// Commit a transcribed voice note to `controller`'s session.
+///
+/// The saved recording is passed to [`VoiceModeController::accept_voice_note`]
+/// even when no words came back, so the session surfaces the recording name
+/// instead of silently dropping the note.
+fn commit_voice_note(
+    controller: &mut VoiceModeController,
+    mut result: ToolResult,
+) -> HermesResult<ToolResult> {
+    let transcript = result
+        .metadata
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let recording = result
+        .metadata
+        .get("path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let (turn, notice) = controller.accept_voice_note(transcript, recording.as_deref())?;
+    if let Some(object) = result.metadata.as_object_mut() {
+        object.insert("accepted".to_owned(), json!(turn.is_some()));
+        if let Some(notice) = notice {
+            object.insert("notice".to_owned(), json!(notice));
+        }
+    }
+    Ok(result)
+}
+
+/// `result` marked as committed to no voice session.
+fn uncommitted_voice_note(mut result: ToolResult) -> ToolResult {
+    if let Some(object) = result.metadata.as_object_mut() {
+        object.insert("accepted".to_owned(), Value::Bool(false));
+    }
+    result
 }
 
 impl Default for TranscribeTool {
@@ -835,6 +1267,10 @@ impl Tool for TranscribeTool {
                 "format": {
                     "type": "string",
                     "enum": ["wav", "mp3", "ogg", "flac", "webm", "m4a", "pcm16"]
+                },
+                "voice_note": {
+                    "type": "boolean",
+                    "description": "Treat the file as a voice note: commit its transcript to the voice session, and name the saved recording when no words were recognized."
                 }
             },
             "required": ["path"],
@@ -846,8 +1282,14 @@ impl Tool for TranscribeTool {
         let safety_policy =
             media_safety_policy(context.path_policy.root(), Some(context.hermes_home.root()));
         let media_context = MediaToolContext::from(context);
-        self.run_with_safety_policy(args, &media_context, &safety_policy)
-            .await
+        self.transcribe_in(
+            args,
+            &media_context,
+            &safety_policy,
+            Some(&context.hermes_home),
+            TinyAsrProvider::installed_for,
+        )
+        .await
     }
 }
 
@@ -2297,6 +2739,220 @@ mod tests {
         assert!(validate_speed(4.0).is_ok());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edge_speak_tool_reports_edge_and_trims_clip_padding() {
+        let rate = 24_000_usize;
+        let mut samples = vec![0_i16; rate / 5];
+        samples.extend(vec![3_000_i16; rate / 2]);
+        samples.extend(vec![0_i16; rate * 9 / 10]);
+        let fixture = crate::audio::build_wav_pcm16(&samples, 24_000, 1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("edge-padded.wav");
+        std::fs::write(&source, &fixture).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = SpeakTool::edge()
+            .with_command(
+                "/bin/cp",
+                vec![source.to_string_lossy().into_owned(), "{output}".to_owned()],
+            )
+            .with_format(AudioFormat::Wav);
+        let result = tool
+            .run(
+                json!({"text": "one sentence", "path": "edge/out.wav", "format": "wav"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["provider"], "edge");
+        let written = std::fs::read(directory.path().join("edge/out.wav")).unwrap();
+        assert!(written.len() < fixture.len(), "{}", written.len());
+    }
+
+    /// A stub ffmpeg that keeps what it is given on standard input and
+    /// answers with `answer`, an executable script.
+    #[cfg(unix)]
+    fn stub_ffmpeg(directory: &Path, answer: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let received = directory.join("received.bin");
+        let decoder = directory.join("ffmpeg");
+        std::fs::write(
+            &decoder,
+            format!(
+                "#!/bin/sh\ncat > \"{}\"\ncat \"{}\"\n",
+                received.display(),
+                answer.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&decoder).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&decoder, permissions).unwrap();
+        (decoder, received)
+    }
+
+    /// Two sentences too long to share one playback chunk.
+    fn two_sentence_reply() -> String {
+        let long = "word ".repeat(20);
+        format!("First sentence {long}ends here. Second sentence {long}ends here too.")
+    }
+
+    /// The padded Edge clip every stub answers with: 200 ms of silence, half a
+    /// second of sound, then 900 ms of silence, at 24 kHz.
+    fn padded_edge_clip() -> Vec<u8> {
+        let rate = 24_000_usize;
+        let mut samples = vec![0_i16; rate / 5];
+        samples.extend(vec![3_000_i16; rate / 2]);
+        samples.extend(vec![0_i16; rate * 9 / 10]);
+        crate::audio::build_wav_pcm16(&samples, 24_000, 1).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_multi_sentence_default_edge_reply_is_paced_per_sentence_and_joined() {
+        let padded = padded_edge_clip();
+        let clip = vec![0xff, 0xfb, 0x90, 0x64];
+        let directory = tempfile::tempdir().unwrap();
+        let mp3 = directory.path().join("edge-clip.mp3");
+        let padded_path = directory.path().join("padded.wav");
+        std::fs::write(&mp3, &clip).unwrap();
+        std::fs::write(&padded_path, &padded).unwrap();
+        let (decoder, received) = stub_ffmpeg(directory.path(), &padded_path);
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let safety = context.safety_policy();
+        let edge = || {
+            SpeakTool::edge().with_command(
+                "/bin/cp",
+                vec![mp3.to_string_lossy().into_owned(), "{output}".to_owned()],
+            )
+        };
+
+        // The default Edge tool synthesizes MP3; its sentences are decoded
+        // and paced, and the paced WAV clips are joined into the one file.
+        let result = edge()
+            .speak_with(
+                json!({"text": two_sentence_reply(), "path": "reply.mp3"}),
+                &context,
+                &safety,
+                Some(&decoder),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(result.metadata["provider"], "edge");
+        assert_eq!(result.metadata["format"], "wav");
+        assert_eq!(result.metadata["content_type"], "audio/wav");
+        assert_eq!(result.metadata["path"], "reply.mp3");
+        let written = std::fs::read(directory.path().join("reply.mp3")).unwrap();
+        // 50 ms of lead, half a second of sound, and 350 ms of tail: 21_600
+        // samples at 24 kHz, twice.
+        assert_eq!(written.len(), 44 + 2 * 2 * 21_600, "{}", written.len());
+        assert_eq!(std::fs::read(&received).unwrap(), clip);
+
+        // Without ffmpeg the compressed clip cannot be paced, so the
+        // utterance is synthesized whole and written as it came back.
+        let result = edge()
+            .speak_with(
+                json!({"text": two_sentence_reply(), "path": "reply.mp3"}),
+                &context,
+                &safety,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["format"], "mp3");
+        assert_eq!(
+            std::fs::read(directory.path().join("reply.mp3")).unwrap(),
+            clip
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_attached_voice_session_synthesizes_each_edge_sentence() {
+        let padded = padded_edge_clip();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("edge-padded.wav");
+        std::fs::write(&source, &padded).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let safety = context.safety_policy();
+        let history = PlaybackHistory::default();
+        history.record_played("Heard before.");
+        let session = VoiceModeController::new(crate::voice::VoiceMode::PushToTalk)
+            .with_playback_history(history);
+        let controller = Arc::new(std::sync::Mutex::new(session));
+        let tool = SpeakTool::edge()
+            .with_command(
+                "/bin/cp",
+                vec![source.to_string_lossy().into_owned(), "{output}".to_owned()],
+            )
+            .with_format(AudioFormat::Wav)
+            .with_voice_controller(Arc::clone(&controller));
+
+        // The attached session's played history is the tool's continuity hint.
+        assert_eq!(tool.previous_utterance().as_deref(), Some("Heard before."));
+        tool.speak_with(
+            json!({"text": two_sentence_reply(), "path": "edge/joined.wav"}),
+            &context,
+            &safety,
+            None,
+        )
+        .await
+        .unwrap();
+        let written = std::fs::read(directory.path().join("edge/joined.wav")).unwrap();
+        assert_eq!(written.len(), 44 + 2 * 21_600 * 2, "{}", written.len());
+        // Speaking to a file is not a played reply: the session's history is
+        // left to the playback pipeline.
+        assert_eq!(
+            controller.lock().unwrap().playback_history().last_played(),
+            Some("Heard before.".to_owned())
+        );
+        assert_eq!(controller.lock().unwrap().turn_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_decoder_paces_a_multi_sentence_edge_reply_through_run() {
+        let padded = padded_edge_clip();
+        let clip = vec![0xff, 0xfb, 0x90, 0x64];
+        let directory = tempfile::tempdir().unwrap();
+        let mp3 = directory.path().join("edge-clip.mp3");
+        let padded_path = directory.path().join("padded.wav");
+        std::fs::write(&mp3, &clip).unwrap();
+        std::fs::write(&padded_path, &padded).unwrap();
+        let (decoder, received) = stub_ffmpeg(directory.path(), &padded_path);
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = SpeakTool::edge()
+            .with_command(
+                "/bin/cp",
+                vec![mp3.to_string_lossy().into_owned(), "{output}".to_owned()],
+            )
+            .with_ffmpeg(Some(decoder));
+
+        // The pinned decoder, not whatever the host has, paces the reply
+        // `run` synthesizes.
+        let result = tool
+            .run(
+                json!({"text": two_sentence_reply(), "path": "reply.mp3"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["format"], "wav");
+        let written = std::fs::read(directory.path().join("reply.mp3")).unwrap();
+        assert_eq!(written.len(), 44 + 2 * 2 * 21_600, "{}", written.len());
+        assert_eq!(std::fs::read(&received).unwrap(), clip);
+    }
+
     #[tokio::test]
     async fn media_tools_refuse_blank_optional_strings_before_secret_resolution() {
         let directory = tempfile::tempdir().unwrap();
@@ -2498,6 +3154,324 @@ mod tests {
         assert_eq!(raw_pcm_result.metadata["format"], "pcm16");
         assert_eq!(raw_pcm_result.metadata["path"], "raw.pcm");
         assert_eq!(raw_pcm_result.metadata["text"], "spoken");
+        handle.abort();
+    }
+
+    /// A stub TinyASR engine under `directory` that hears "recovered words",
+    /// with the model files it needs written into `models`. Answers the
+    /// engine's path.
+    #[cfg(unix)]
+    fn stub_tinyasr(directory: &Path, models: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::stt::{TINYASR_LID_FILE, TINYASR_VAD_FILE};
+
+        std::fs::create_dir_all(models).unwrap();
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE, "en-ru-uk.tzf"] {
+            std::fs::write(models.join(name), b"model").unwrap();
+        }
+        let engine = directory.join("hermes-asr");
+        std::fs::write(
+            &engine,
+            r#"#!/bin/sh
+cat >/dev/null
+if [ "$1" = "detect" ]; then
+  printf '%s' '{"language":"en","speech":6.0,"p":0.95}'
+else
+  printf '%s' '{"text":"recovered words"}'
+fi
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&engine).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&engine, permissions).unwrap();
+        engine
+    }
+
+    /// A local transcription endpoint that hears nothing, so an empty
+    /// transcript is all the configured engine ever returns. Answers its base
+    /// URL and the task serving it.
+    async fn silent_transcription_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::Router;
+        use axum::routing::post;
+
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|| async { axum::Json(json!({"text": ""})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, handle)
+    }
+
+    /// Run `tool` over `args` for the session `home`, asking the engine
+    /// installed for that home about an empty transcript.
+    async fn transcribe_for_session(
+        tool: &TranscribeTool,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety: &OutboundSafetyPolicy,
+        home: &HermesHome,
+    ) -> HermesResult<ToolResult> {
+        tool.transcribe_in(
+            args,
+            context,
+            safety,
+            Some(home),
+            TinyAsrProvider::installed_for,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_note_empty_remote_transcript_uses_tinyasr_and_names_the_recording() {
+        use crate::voice::VoiceMode;
+
+        let (base, handle) = silent_transcription_endpoint().await;
+        let directory = tempfile::tempdir().unwrap();
+        let engine = stub_tinyasr(directory.path(), directory.path());
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        std::fs::write(directory.path().join("voice.wav"), wav).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("OPENAI_API_KEY", "tool-stt-fallback-key")
+            .unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let fallback = TinyAsrProvider::new(&engine, directory.path())
+            .with_language("en")
+            .with_system_language("en");
+        let tool = TranscribeTool::new()
+            .with_base_url(&base, true)
+            .with_tinyasr_fallback(fallback);
+        let mut session = VoiceModeController::new(VoiceMode::PushToTalk);
+        assert!(session.press_push_to_talk());
+        let controller = Arc::new(std::sync::Mutex::new(session));
+        let safety = context.safety_policy();
+        let recovered = tool
+            .run_voice_note(
+                json!({"path": "voice.wav"}),
+                &context,
+                &safety,
+                None,
+                &controller,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.metadata["provider"], "tinyasr");
+        assert_eq!(recovered.metadata["text"], "recovered words");
+        assert_eq!(recovered.metadata["no_speech"], false);
+        assert_eq!(recovered.metadata["accepted"], true);
+        assert_eq!(
+            controller
+                .lock()
+                .unwrap()
+                .turns()
+                .last()
+                .map(|turn| turn.text.as_str()),
+            Some("recovered words")
+        );
+
+        // An empty transcript is left empty only when the second opinion is
+        // switched off: otherwise the engine installed on this host would be
+        // asked.
+        let plain = TranscribeTool::new()
+            .with_base_url(&base, true)
+            .without_tinyasr_fallback();
+        let empty = plain
+            .run_voice_note(
+                json!({"path": "voice.wav"}),
+                &context,
+                &safety,
+                None,
+                &controller,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.metadata["no_speech"], true);
+        assert_eq!(empty.metadata["accepted"], false);
+        let notice = empty.metadata["notice"].as_str().unwrap();
+        assert!(notice.contains("voice.wav"), "{notice}");
+        assert_eq!(controller.lock().unwrap().turn_count(), 1);
+        handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_transcript_goes_to_the_engine_installed_for_the_session_home() {
+        use crate::stt::tinyasr_models_dir;
+
+        let (base, handle) = silent_transcription_endpoint().await;
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        let engine = stub_tinyasr(directory.path(), &tinyasr_models_dir(home.root()));
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        std::fs::write(directory.path().join("voice.wav"), wav).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("OPENAI_API_KEY", "tool-stt-fallback-key")
+            .unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let safety = context.safety_policy();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked_home = Arc::clone(&asked);
+        // The tool itself asks this about the session home, as the installed
+        // engine lookup would.
+        let installed = |home: &HermesHome| {
+            asked_home.lock().unwrap().push(home.root().to_path_buf());
+            Some(
+                TinyAsrProvider::new(&engine, tinyasr_models_dir(home.root()))
+                    .with_language("en")
+                    .with_downloads(false),
+            )
+        };
+        let tool = || TranscribeTool::new().with_base_url(&base, true);
+
+        // The default asks about the session home, and the answer wins.
+        let recovered = tool()
+            .transcribe_in(
+                json!({"path": "voice.wav"}),
+                &context,
+                &safety,
+                Some(&home),
+                installed,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.metadata["provider"], "tinyasr");
+        assert_eq!(recovered.metadata["text"], "recovered words");
+        assert_eq!(recovered.metadata["no_speech"], false);
+        assert!(
+            !recovered
+                .metadata
+                .as_object()
+                .unwrap()
+                .contains_key("accepted")
+        );
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [home.root().to_path_buf()].as_slice()
+        );
+
+        // Switched off, the engine is not asked at all.
+        let unasked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unasked_home = Arc::clone(&unasked);
+        let empty = tool()
+            .without_tinyasr_fallback()
+            .transcribe_in(
+                json!({"path": "voice.wav"}),
+                &context,
+                &safety,
+                Some(&home),
+                |home: &HermesHome| {
+                    unasked_home.lock().unwrap().push(home.root().to_path_buf());
+                    Some(TinyAsrProvider::new(
+                        &engine,
+                        tinyasr_models_dir(home.root()),
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.metadata["provider"], "openai-stt");
+        assert_eq!(empty.metadata["no_speech"], true);
+        assert!(unasked.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_voice_note_is_committed_through_the_attached_session() {
+        use crate::stt::tinyasr_models_dir;
+        use crate::voice::VoiceMode;
+
+        let (base, handle) = silent_transcription_endpoint().await;
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        let engine = stub_tinyasr(directory.path(), &tinyasr_models_dir(home.root()));
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        std::fs::write(directory.path().join("voice.wav"), wav).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("OPENAI_API_KEY", "tool-stt-fallback-key")
+            .unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let safety = context.safety_policy();
+        let tool = || TranscribeTool::new().with_base_url(&base, true);
+        let session = VoiceModeController::new(VoiceMode::PushToTalk);
+        let controller = Arc::new(std::sync::Mutex::new(session));
+        assert!(controller.lock().unwrap().press_push_to_talk());
+        let note = json!({"path": "voice.wav", "voice_note": true});
+
+        // A voice note goes through the attached session. Its route asks the
+        // engine installed for the session home itself, which this host does
+        // not have, so the engine is pinned to stand in for it.
+        let recovered = tool()
+            .with_tinyasr_fallback(TinyAsrProvider::new(
+                &engine,
+                tinyasr_models_dir(home.root()),
+            ))
+            .with_voice_controller(Arc::clone(&controller));
+        let committed = transcribe_for_session(&recovered, note.clone(), &context, &safety, &home)
+            .await
+            .unwrap();
+        assert_eq!(committed.metadata["accepted"], true);
+        assert_eq!(committed.metadata["provider"], "tinyasr");
+        assert_eq!(
+            controller
+                .lock()
+                .unwrap()
+                .turns()
+                .last()
+                .map(|turn| turn.text.as_str()),
+            Some("recovered words")
+        );
+
+        // A voice note nobody heard a word in names the recording instead.
+        let silent = tool()
+            .without_tinyasr_fallback()
+            .with_voice_controller(Arc::clone(&controller));
+        let empty = transcribe_for_session(&silent, note, &context, &safety, &home)
+            .await
+            .unwrap();
+        assert_eq!(empty.metadata["no_speech"], true);
+        assert_eq!(empty.metadata["accepted"], false);
+        let notice = empty.metadata["notice"].as_str().unwrap();
+        assert!(notice.contains("voice.wav"), "{notice}");
+        assert_eq!(controller.lock().unwrap().turn_count(), 1);
+
+        // Without a session to commit to, the note is reported uncommitted.
+        let orphan = tool().without_tinyasr_fallback();
+        let uncommitted = transcribe_for_session(
+            &orphan,
+            json!({"path": "voice.wav", "voice_note": true}),
+            &context,
+            &safety,
+            &home,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uncommitted.metadata["accepted"], false);
+        assert!(uncommitted.metadata["notice"].is_string());
+
+        // The flag is a boolean, nothing else.
+        let error = transcribe_for_session(
+            &tool(),
+            json!({"path": "voice.wav", "voice_note": "yes"}),
+            &context,
+            &safety,
+            &home,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)), "{error:?}");
         handle.abort();
     }
 

@@ -64,7 +64,7 @@ use hermes_tools::trait_def::{
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 
 use crate::checkpoints::file_versions::{
     CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,
@@ -130,6 +130,19 @@ use crate::usage_anchor::{
     UsageAnchor, anchored_context_tokens, capture_usage_anchor, persisted_value,
     processed_prompt_tokens, release_discarded_reply, repriced_usage_anchor, restore_persisted,
 };
+
+fn extract_ollama_num_ctx_from_yaml(yaml_text: &str) -> Option<usize> {
+    let root = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml_text).ok()?;
+    root.get("model")
+        .and_then(|model| model.get("ollama_num_ctx"))
+        .or_else(|| root.get("ollama_num_ctx"))
+        .and_then(serde_yaml_ng::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+}
+
+fn take_back_iteration(iterations: &mut usize) {
+    *iterations = iterations.saturating_sub(1);
+}
 
 /// Default broadcast capacity for live [`AgentEvent`] subscribers.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -2501,6 +2514,14 @@ pub struct AgentInner {
     last_tool_image_sweep: AtomicU64,
     /// Runtime-switchable provider model identifier.
     model: RwLock<String>,
+    /// Primary, fallback, and voice-turn reasoning effort snapshots.
+    reasoning_runtime: Mutex<crate::route_runtime_snapshot::ReasoningRuntime>,
+    /// Root-chat preview routes inherited by same-profile delegated sessions.
+    preview_bridges: Mutex<HashMap<SessionId, crate::delegate::PreviewBridge>>,
+    /// Serialization shared by every caller targeting one chat's preview pane.
+    preview_locks: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Non-blocking served-context observations keyed by local route and model.
+    ollama_served: Arc<Mutex<crate::ollama_served_context::ServedContextTracker>>,
     /// Active per-session title follow-up for the current turn.
     title_followups: Mutex<BoundedSessionMap<crate::title_generator::TitleFollowup>>,
     /// Opener title upgrades deferred until the turn settles.
@@ -2550,6 +2571,38 @@ impl Drop for TitleStreamHoldGuard<'_> {
             self.agent.release_title_stream_hold(&self.session_id);
         }
     }
+}
+
+struct VoiceReasoningGuard<'a> {
+    agent: &'a AIAgent,
+}
+
+impl<'a> VoiceReasoningGuard<'a> {
+    fn enter(agent: &'a AIAgent, execution_context: &TurnExecutionContext) -> Option<Self> {
+        if execution_context.surface.as_deref() != Some(hermes_core::VOICE_LIVE_SURFACE) {
+            return None;
+        }
+        let effort = agent
+            .config
+            .config
+            .auxiliary
+            .get("voice_chat")
+            .and_then(|route| route.reasoning_effort.clone());
+        agent.begin_voice_reasoning_override(effort);
+        Some(Self { agent })
+    }
+}
+
+impl Drop for VoiceReasoningGuard<'_> {
+    fn drop(&mut self) {
+        self.agent.end_voice_reasoning_override();
+    }
+}
+
+enum PreviewToolAdmission {
+    NotRequired,
+    Denied(&'static str),
+    Ready(tokio::sync::OwnedSemaphorePermit),
 }
 
 struct TurnEntryGate {
@@ -3606,6 +3659,9 @@ impl AIAgent {
             memory_reviews: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
             store: MemorySkillCountStore::new(),
         };
+        let reasoning_runtime = crate::route_runtime_snapshot::ReasoningRuntime::new(
+            config.config.reasoning_effort.clone(),
+        );
 
         Ok(Self {
             inner: Arc::new(AgentInner {
@@ -3674,6 +3730,12 @@ impl AIAgent {
                 clip_replay: Mutex::new(clip_replay),
                 last_tool_image_sweep: AtomicU64::new(now_epoch),
                 model: RwLock::new(model),
+                reasoning_runtime: Mutex::new(reasoning_runtime),
+                preview_bridges: Mutex::new(HashMap::new()),
+                preview_locks: Mutex::new(HashMap::new()),
+                ollama_served: Arc::new(Mutex::new(
+                    crate::ollama_served_context::ServedContextTracker::default(),
+                )),
                 title_followups: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 deferred_title_upgrades: Mutex::new(BoundedSessionMap::new(
                     MAX_TRACKED_APPROVAL_SESSIONS,
@@ -5281,9 +5343,9 @@ impl AIAgent {
             .keep_recent_turns
             .max(1)
             .saturating_mul(2);
-        let protect_tail_tokens = compressor.tail_token_budget(self.config.context_window);
+        let protect_tail_tokens = compressor.tail_token_budget(self.effective_context_window());
         let effective_input_window = ContextCompressor::effective_input_window(
-            self.config.context_window,
+            self.effective_context_window(),
             self.config.config.max_tokens,
         );
         let candidate = prune_old_tool_results_with_pressure(
@@ -5292,7 +5354,7 @@ impl AIAgent {
             MAX_PRUNABLE_TOOL_RESULT_BYTES,
             None,
             protect_tail_tokens,
-            self.config.context_window,
+            self.effective_context_window(),
             effective_input_window,
         )?
         .messages;
@@ -5694,6 +5756,241 @@ impl AIAgent {
         match self.model.read() {
             Ok(model) => model.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn lock_reasoning_runtime(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::route_runtime_snapshot::ReasoningRuntime> {
+        match self.reasoning_runtime.lock() {
+            Ok(runtime) => runtime,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Effort the next main-turn request must carry.
+    #[must_use]
+    pub fn current_reasoning_effort(&self) -> Option<String> {
+        self.lock_reasoning_runtime().current().map(str::to_owned)
+    }
+
+    /// Record an effort explicitly selected by the user.
+    pub fn set_reasoning_effort(&self, effort: Option<String>) {
+        self.lock_reasoning_runtime().set_user_effort(effort);
+    }
+
+    /// Install a fallback route's freshly resolved effort.
+    pub fn begin_fallback_reasoning(&self, effort: Option<String>) {
+        self.lock_reasoning_runtime().begin_fallback(effort);
+    }
+
+    /// Restore the session effort without retaining a route-derived override.
+    pub fn restore_primary_reasoning(&self) {
+        self.lock_reasoning_runtime().restore_primary();
+    }
+
+    /// Apply a one-turn voice effort outside the durable session snapshot.
+    pub fn begin_voice_reasoning_override(&self, effort: Option<String>) {
+        self.lock_reasoning_runtime().begin_voice(effort);
+    }
+
+    /// End the current voice effort override.
+    pub fn end_voice_reasoning_override(&self) {
+        self.lock_reasoning_runtime().end_voice();
+    }
+
+    fn note_served_reasoning_route(&self, request: &ChatRequest, served_model: &str) {
+        let fallback_served = served_model != request.model
+            && self.config.config.fallbacks.iter().any(|fallback| {
+                Self::fallback_route_model(fallback, &request.model)
+                    .eq_ignore_ascii_case(served_model)
+            });
+        if fallback_served {
+            self.begin_fallback_reasoning(
+                hermes_providers::persistent_reasoning::fallback_wire_effort(
+                    request.reasoning_effort.as_deref(),
+                ),
+            );
+        } else {
+            self.restore_primary_reasoning();
+        }
+    }
+
+    fn lock_preview_bridges(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SessionId, crate::delegate::PreviewBridge>> {
+        match self.preview_bridges.lock() {
+            Ok(bridges) => bridges,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn preview_bridge_for_delegated_child(
+        &self,
+        parent_session_id: &SessionId,
+        child_session_id: &SessionId,
+    ) -> crate::delegate::PreviewBridge {
+        let mut bridge = self.preview_bridge(parent_session_id).unwrap_or_else(|| {
+            crate::delegate::PreviewBridge {
+                session_id: parent_session_id.as_str().to_owned(),
+                worker_id: child_session_id.as_str().to_owned(),
+                profile_home: self.config.home.root().to_string_lossy().into_owned(),
+                allow_saved_logins: false,
+            }
+        });
+        child_session_id.as_str().clone_into(&mut bridge.worker_id);
+        bridge.allow_saved_logins = false;
+        bridge
+    }
+
+    pub(crate) fn preview_bridge(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::delegate::PreviewBridge> {
+        if let Some(bridge) = self.lock_preview_bridges().get(session_id).cloned() {
+            return Some(bridge);
+        }
+        let session = self.store.get_session(session_id).ok().flatten()?;
+        let stored_bridge = self
+            .store
+            .load_messages(session_id)
+            .ok()
+            .and_then(|messages| {
+                let message = messages.first()?;
+                let metadata = message.display_metadata.as_ref()?;
+                if let Some(parent) = session.parent_session_id.as_ref()
+                    && let Some(recorded_parent) = metadata
+                        .get("_delegate_from")
+                        .and_then(serde_json::Value::as_str)
+                    && recorded_parent != parent.as_str()
+                {
+                    return None;
+                }
+                crate::delegate::PreviewBridge::from_metadata(metadata, session_id.as_str())
+            });
+        let bridge = stored_bridge.unwrap_or_else(|| crate::delegate::PreviewBridge {
+            session_id: session_id.as_str().to_owned(),
+            worker_id: session_id.as_str().to_owned(),
+            profile_home: self.config.home.root().to_string_lossy().into_owned(),
+            allow_saved_logins: session.parent_session_id.is_none(),
+        });
+        self.lock_preview_bridges()
+            .insert(session_id.clone(), bridge.clone());
+        Some(bridge)
+    }
+
+    fn requested_ollama_num_ctx(&self) -> Option<usize> {
+        std::fs::read_to_string(self.config.home.config_file())
+            .ok()
+            .as_deref()
+            .and_then(extract_ollama_num_ctx_from_yaml)
+            .or_else(|| {
+                self.config
+                    .config
+                    .upstream
+                    .get("model")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|model| model.get("ollama_num_ctx"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+            })
+            .or_else(|| {
+                self.config
+                    .config
+                    .upstream
+                    .get("ollama_num_ctx")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+            })
+    }
+
+    fn served_context_route(
+        &self,
+        model: &str,
+    ) -> crate::ollama_served_context::ServedContextRoute {
+        crate::ollama_served_context::ServedContextRoute {
+            model: model.to_owned(),
+            base_url: self.config.config.base_url.clone().unwrap_or_default(),
+        }
+    }
+
+    fn lock_ollama_served(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::ollama_served_context::ServedContextTracker> {
+        match self.ollama_served.lock() {
+            Ok(served) => served,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn effective_context_window_for(&self, model: &str) -> usize {
+        let wanted = self.config.context_window;
+        self.lock_ollama_served()
+            .clamp(&self.served_context_route(model), wanted)
+    }
+
+    fn effective_context_window(&self) -> usize {
+        self.effective_context_window_for(&self.current_model())
+    }
+
+    fn start_ollama_served_probe(&self, session_id: &SessionId, model: &str) {
+        let Some(wanted) = self.requested_ollama_num_ctx() else {
+            return;
+        };
+        let model = model.to_owned();
+        let route = self.served_context_route(&model);
+        let should_probe = {
+            let mut served = self.lock_ollama_served();
+            let _ = served.begin_reply(&route);
+            served.needs_probe(&route)
+        };
+        if !should_probe {
+            return;
+        }
+        let agent = self.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            let served_window =
+                crate::ollama_served_context::query_served_context(&route.model, &route.base_url)
+                    .await;
+            let warning =
+                agent
+                    .lock_ollama_served()
+                    .record_served(&route, served_window, &model, wanted);
+            if let Some(message) = warning {
+                agent.emit_for_session(
+                    &session_id,
+                    AgentEvent::Status {
+                        level: "warn".to_owned(),
+                        message,
+                    },
+                );
+            }
+        });
+    }
+
+    fn note_ollama_reply_complete(&self, session_id: &SessionId, served_model: &str) {
+        let Some(wanted) = self.requested_ollama_num_ctx() else {
+            return;
+        };
+        let served_model = if served_model.is_empty() {
+            self.current_model()
+        } else {
+            served_model.to_owned()
+        };
+        self.start_ollama_served_probe(session_id, &served_model);
+        let route = self.served_context_route(&served_model);
+        let warning = self
+            .lock_ollama_served()
+            .reply_complete(&route, &served_model, wanted);
+        if let Some(message) = warning {
+            self.emit_for_session(
+                session_id,
+                AgentEvent::Status {
+                    level: "warn".to_owned(),
+                    message,
+                },
+            );
         }
     }
 
@@ -6606,7 +6903,7 @@ impl AIAgent {
         identity: &ChildIdentity,
     ) -> HermesResult<SessionMetadata> {
         let system_prompt = self.child_system_prompt(parent_session_id, platform, base_prompts)?;
-        self.create_session_record_with_system_prompt(
+        let session = self.create_session_record_with_system_prompt(
             session_id,
             title,
             platform,
@@ -6614,7 +6911,12 @@ impl AIAgent {
             &system_prompt,
             Some("delegate"),
             Some(identity),
-        )
+        )?;
+        if let Some(bridge) = &identity.preview_bridge {
+            self.lock_preview_bridges()
+                .insert(session.id.clone(), bridge.clone());
+        }
+        Ok(session)
     }
 
     /// Render a delegated child's system prompt, refusing an active rollback.
@@ -7151,6 +7453,7 @@ impl AIAgent {
         execution_context: &TurnExecutionContext,
         turn_anchor: &mut Option<TurnAnchor>,
     ) -> HermesResult<TurnOutcome> {
+        let _voice_reasoning = VoiceReasoningGuard::enter(self, execution_context);
         Self::ensure_not_cancelled(&cancel)?;
         // The route facts the closing passes read, derived once per turn so the loop,
         // the grace handoff, and every usage anchor share them.
@@ -7537,9 +7840,34 @@ impl AIAgent {
                         trace_state.usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
+                    if metered_partial.is_none()
+                        && ProviderFailureClass::from_agent_error(error.error())
+                            == Some(ProviderFailureClass::ContextOverflow)
+                        && self
+                            .store
+                            .compression_lock_holder(session_id)
+                            .is_ok_and(|holder| holder.is_some())
+                    {
+                        // The provider rejected this body. Wait for the rival
+                        // compaction and re-enter the pass before another send;
+                        // never replay the rejected uncompacted request.
+                        if !self
+                            .wait_out_overflow_compaction(
+                                session_id,
+                                &mut turn_compaction_guard,
+                                &mut cancel,
+                            )
+                            .await?
+                        {
+                            self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
+                            return Err(request_deferred_error());
+                        }
+                        take_back_iteration(&mut iterations);
+                        had_error_recovery = true;
+                        continue;
+                    }
                     if is_request_deferred_error(error.error())
                         && metered_partial.is_none()
-                        && iterations < max_iterations
                         && let Some(waited) =
                             crate::compaction::resume_after_compression_deferral(
                                 compression_deferral_reason,
@@ -7551,6 +7879,7 @@ impl AIAgent {
                         // Wait for it and re-enter the iteration instead of
                         // surfacing a deferred turn, up to the shared wait cap.
                         turn_compaction_guard.waits = waited;
+                        take_back_iteration(&mut iterations);
                         had_error_recovery = true;
                         tracing::debug!(
                             session_id = %session_id,
@@ -7572,8 +7901,8 @@ impl AIAgent {
                     if verdict.retryable()
                         && metered_partial.is_none()
                         && outer_loop_errors < outer_error_cap
-                        && iterations < max_iterations
                     {
+                        take_back_iteration(&mut iterations);
                         had_error_recovery = true;
                         tracing::debug!(
                             session_id = %session_id,
@@ -7598,6 +7927,7 @@ impl AIAgent {
             self.note_model_response(session_id);
             turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
+            self.note_ollama_reply_complete(session_id, &response.model);
             usage.add_assign(response.usage);
             trace_state.usage.add_assign(response.usage);
             trace_state.api_calls = trace_state.api_calls.saturating_add(1);
@@ -7930,7 +8260,8 @@ impl AIAgent {
                     continue;
                 }
                 turn_clock.heartbeat();
-                let call_cancel = batch_wait.receiver();
+                let wait_cancel = batch_wait.receiver();
+                let turn_cancel = cancel.clone();
                 let mut checkpoint_state = TurnCheckpointState {
                     turn: u64::try_from(turn_number).unwrap_or(u64::MAX),
                     attempted: &mut checkpoint_attempted,
@@ -7938,19 +8269,18 @@ impl AIAgent {
                     landed_writes: &mut turn_landed_writes,
                     effect_disposition: None,
                 };
-                // `execute_tool_call` races every internal await against its
-                // own cancel receiver and always pairs the emitted
-                // `ToolStarted` with a completion, so it is awaited directly:
-                // an outer race could drop the future before that pairing.
-                // This batch-local receiver also carries a session redirect,
-                // which releases the current wait without stopping the turn.
+                // Hard turn cancellation owns approval and ordinary execution.
+                // The batch-local receiver goes only to the tool context, where
+                // a session redirect releases wait-aware tools without
+                // cancelling an interactive approval or an approved fast tool.
                 let executed = self
                     .execute_tool_call(
                         session_id,
                         call,
                         delegation_depth,
                         max_delegation_depth,
-                        call_cancel,
+                        turn_cancel,
+                        wait_cancel,
                         &mut checkpoint_state,
                     )
                     .await;
@@ -8010,8 +8340,9 @@ impl AIAgent {
         }
 
         if !completed {
-            Self::ensure_not_cancelled(&cancel)?;
-            // The grace handoff answers the trailing summary request, so its
+            'grace: loop {
+                Self::ensure_not_cancelled(&cancel)?;
+                // The grace handoff answers the trailing summary request, so its
             // wire projection keeps that row even when a per-request selection
             // trims earlier rows. The stock host owns every context hook, so
             // the selection itself is the identity today; the tail-preserving
@@ -8110,10 +8441,32 @@ impl AIAgent {
                 Ok(Err(error)) | Err(error) => {
                     // A stream that reported metered usage before failing is
                     // billable even though no response was returned.
-                    if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
+                    let metered_partial = take_stream_usage(&stream_usage);
+                    if let Some(interrupted_usage) = metered_partial {
                         usage.add_assign(interrupted_usage);
                         trace_state.usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
+                    }
+                    if metered_partial.is_none()
+                        && ProviderFailureClass::from_agent_error(&error)
+                            == Some(ProviderFailureClass::ContextOverflow)
+                        && self
+                            .store
+                            .compression_lock_holder(session_id)
+                            .is_ok_and(|holder| holder.is_some())
+                    {
+                        if !self
+                            .wait_out_overflow_compaction(
+                                session_id,
+                                &mut turn_compaction_guard,
+                                &mut cancel,
+                            )
+                            .await?
+                        {
+                            self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
+                            return Err(request_deferred_error());
+                        }
+                        continue 'grace;
                     }
                     self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(error);
@@ -8123,6 +8476,7 @@ impl AIAgent {
             self.note_model_response(session_id);
             turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
+            self.note_ollama_reply_complete(session_id, &response.model);
             iterations = iterations.saturating_add(1);
             self.note_skill_review_iteration(session_id);
             usage.add_assign(response.usage);
@@ -8183,6 +8537,8 @@ impl AIAgent {
                     ),
                 },
             );
+                break 'grace;
+            }
         }
 
         // Usage persistence is fallible, so the finishing event follows it. An
@@ -8394,10 +8750,14 @@ impl AIAgent {
         let measured = reading && anchor.is_some_and(|anchor| !anchor.prompt_only);
         let result = if measured {
             let model = self.current_model();
+            let bound = crate::compaction::host_views::ProviderBoundView::new(
+                &self.config.config.provider,
+                self.provider.name(),
+            );
             self.store.persist_usage_anchor(
                 session_id,
                 value.as_ref(),
-                Some((self.provider.name(), model.as_str())),
+                Some((bound.persisted_provider(), model.as_str())),
             )
         } else {
             self.store
@@ -10593,12 +10953,18 @@ impl AIAgent {
         session_id: &SessionId,
         messages: &[Message],
     ) -> Option<BackgroundReviewPreask> {
+        let parent_id = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|session| session.parent_session_id);
         let mut pending = match self.background_review_preasks.lock() {
             Ok(pending) => pending,
             Err(poisoned) => poisoned.into_inner(),
         };
         let position = pending.iter().position(|preask| {
-            preask.session_id == *session_id
+            (preask.session_id == *session_id || parent_id.as_ref() == Some(&preask.session_id))
                 && messages
                     .iter()
                     .any(|message| message.content.contains(&preask.review_prompt))
@@ -10690,6 +11056,58 @@ impl AIAgent {
         })
     }
 
+    async fn wait_out_overflow_compaction(
+        &self,
+        session_id: &SessionId,
+        turn_guard: &mut TurnCompactionGuard,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> HermesResult<bool> {
+        self.wait_out_overflow_compaction_with_timeout(
+            session_id,
+            turn_guard,
+            cancel,
+            Duration::from_secs(DEFAULT_COMPRESSION_LOCK_TTL_SECS),
+        )
+        .await
+    }
+
+    async fn wait_out_overflow_compaction_with_timeout(
+        &self,
+        session_id: &SessionId,
+        turn_guard: &mut TurnCompactionGuard,
+        cancel: &mut watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> HermesResult<bool> {
+        if !turn_guard.note_deferral_wait() {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        loop {
+            match self.store.compression_lock_holder(session_id) {
+                Ok(None) => return Ok(true),
+                Ok(Some(_)) if started.elapsed() < timeout => {}
+                Ok(Some(_)) => {
+                    turn_guard.exhaust_deferral_waits();
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "overflow compaction wait expired; deferring without another wait"
+                    );
+                    return Ok(false);
+                }
+                Err(error) => {
+                    turn_guard.exhaust_deferral_waits();
+                    tracing::warn!(
+                        session_id = %session_id,
+                        %error,
+                        "overflow compaction lock became unreadable; deferring without another wait"
+                    );
+                    return Ok(false);
+                }
+            }
+            Self::await_with_cancel(cancel, tokio::time::sleep(Duration::from_millis(50))).await?;
+        }
+    }
+
     /// Prune and compress the transcript when configured thresholds are exceeded.
     #[doc(hidden)]
     pub async fn maybe_compress(
@@ -10740,7 +11158,7 @@ impl AIAgent {
     }
 
     fn compaction_threshold_tokens(&self) -> u64 {
-        u64::try_from(self.config.context_window)
+        u64::try_from(self.effective_context_window())
             .unwrap_or(u64::MAX)
             .saturating_mul(u64::from(self.config.config.compression.threshold_pct))
             / 100
@@ -10887,7 +11305,7 @@ impl AIAgent {
         else {
             return false;
         };
-        let hard_limit = compressor.estimated_tokens(messages) >= self.config.context_window;
+        let hard_limit = compressor.estimated_tokens(messages) >= self.effective_context_window();
         if self.compaction_awaits_real_usage(session_id, hard_limit) {
             return false;
         }
@@ -11172,7 +11590,8 @@ impl AIAgent {
 
         let turn_compaction_paused = turn_guard.as_deref().is_some_and(|guard| guard.paused);
         if after_tool_results && anchored && !turn_compaction_paused && prepared_outcome.is_none() {
-            let route_plan = compressor.route_compaction_plan(self.config.context_window, None);
+            let route_plan =
+                compressor.route_compaction_plan(self.effective_context_window(), None);
             let policy = ToolJumpPolicy {
                 // The Rust port has no compression-checkpoint precondition;
                 // policy unit tests cover that guard explicitly.
@@ -11180,7 +11599,7 @@ impl AIAgent {
                 interrupt_requested: *cancel.borrow(),
                 steer_staged: self.has_undispatched_steer_row(session_id),
                 pressure_tokens,
-                threshold_tokens: compressor.threshold_tokens_for(self.config.context_window),
+                threshold_tokens: compressor.threshold_tokens_for(self.effective_context_window()),
                 last_prompt_tokens: usage.last_prompt_tokens,
                 last_response_prompt_tokens: usage.last_response_prompt_tokens,
                 last_cache_read_tokens: usage.last_cache_read_tokens,
@@ -11196,7 +11615,7 @@ impl AIAgent {
                 session_id,
                 Some(pressure_tokens),
                 output_reserve,
-                self.config.context_window,
+                self.effective_context_window(),
                 &policy,
                 &route_plan,
                 || {
@@ -11380,7 +11799,7 @@ impl AIAgent {
                 };
                 !compressor.should_compress_with_reading(
                     &restored_model,
-                    self.config.context_window,
+                    self.effective_context_window(),
                     Some(fit),
                 )
             },
@@ -11457,7 +11876,7 @@ impl AIAgent {
         let compressor = ContextCompressor::new(self.config.config.compression.clone());
         let request_messages = projection_model_messages(messages, turn_start, model_user_input);
         let hard_limit =
-            compressor.estimated_tokens(&request_messages) >= self.config.context_window;
+            compressor.estimated_tokens(&request_messages) >= self.effective_context_window();
         // A response after the latest summary unblocks only this running turn.
         // The durable verdict still settles at turn end, so a later failure
         // cannot consume the wait with a stale or unconfirmed reading.
@@ -11482,7 +11901,7 @@ impl AIAgent {
         });
         if !compressor.should_compress_with_reading(
             &request_messages,
-            self.config.context_window,
+            self.effective_context_window(),
             Some(pressure),
         ) {
             return Ok(None);
@@ -11517,7 +11936,7 @@ impl AIAgent {
             session_id,
             Some(pressure),
             output_reserve,
-            self.config.context_window,
+            self.effective_context_window(),
             false,
         ) {
             tracing::info!(
@@ -11554,7 +11973,7 @@ impl AIAgent {
                 }
             }
         }
-        let prepared_outcome = prepared.take(messages, session_id);
+        let prepared_outcome = prepared.take_with_canonical(messages, session_id, messages);
         Ok(Some(CompressionPreflight {
             compressor,
             prepared_outcome,
@@ -11574,7 +11993,7 @@ impl AIAgent {
             .max_tokens
             .filter(|cap| *cap > 0)
             .map_or(0, |cap| usize::try_from(cap).unwrap_or(usize::MAX));
-        TurnWindow::new(self.config.context_window, reserve)
+        TurnWindow::new(self.effective_context_window(), reserve)
     }
 
     /// Summarize a threshold-crossing candidate with the optional auxiliary provider.
@@ -11593,7 +12012,7 @@ impl AIAgent {
                 provider.as_ref(),
                 model,
                 candidate,
-                self.config.context_window,
+                self.effective_context_window(),
             )
             .await
         {
@@ -11638,7 +12057,7 @@ impl AIAgent {
                 provider.as_ref(),
                 model,
                 candidate,
-                self.config.context_window,
+                self.effective_context_window(),
             )
             .await;
         Self::ensure_prepared_not_cancelled(pending)?;
@@ -11895,12 +12314,12 @@ impl AIAgent {
             self.config.config.base_url.clone(),
             model,
             self.config.config.max_tokens,
-            self.config.config.reasoning_effort.clone(),
+            self.current_reasoning_effort(),
             self.config.config.thinking_budget,
             self.configured_service_tier(),
         );
         inputs.api_mode = Some(self.config.config.api_mode.clone());
-        inputs.context_window = self.config.context_window;
+        inputs.context_window = self.effective_context_window_for(model);
         inputs.fallback_routes = self.output_cap_fallback_routes(model);
         inputs
     }
@@ -11998,7 +12417,7 @@ impl AIAgent {
         requested: Option<u32>,
     ) -> Option<u32> {
         let requested = requested?;
-        let context_limit = u32::try_from(self.config.context_window).unwrap_or(u32::MAX);
+        let context_limit = u32::try_from(self.effective_context_window()).unwrap_or(u32::MAX);
         let model_limit =
             Self::route_output_limit(provider, api_mode, model).unwrap_or(context_limit);
         let upper = context_limit.min(model_limit).max(1);
@@ -12183,7 +12602,7 @@ impl AIAgent {
             session_id,
             request,
             &route,
-            self.config.context_window,
+            self.effective_context_window(),
             0,
             output_reserve,
         )
@@ -12191,7 +12610,7 @@ impl AIAgent {
             || deferred_prepared_send_decision(
                 session_id,
                 request,
-                self.config.context_window,
+                self.effective_context_window(),
                 0,
                 output_reserve,
             )
@@ -12362,7 +12781,7 @@ impl AIAgent {
             if *cancel.borrow() {
                 return Err(OuterLoopError::session_turn(Self::cancelled_error()));
             }
-            self.restart_skill_review(session_id);
+            self.restart_skill_review(&preask.session_id);
             if taught_nothing {
                 if let Some(memory_prompt) = preask.memory_prompt {
                     for message in &mut messages {
@@ -12386,6 +12805,10 @@ impl AIAgent {
                 }
             }
         }
+        // Every completion enters the router at its primary route. A fallback
+        // served by the previous completion remains observable only until this
+        // next primary attempt begins.
+        self.restore_primary_reasoning();
         let model = self.current_model();
         let service_tier = self.configured_service_tier();
         let output_inputs = self.output_cap_inputs(&model);
@@ -12428,7 +12851,7 @@ impl AIAgent {
             tools,
             temperature: None,
             stream: self.config.config.display.streaming,
-            reasoning_effort: self.config.config.reasoning_effort.clone(),
+            reasoning_effort: self.current_reasoning_effort(),
             thinking_budget: self.config.config.thinking_budget,
             tool_choice: None,
             service_tier,
@@ -12481,7 +12904,8 @@ impl AIAgent {
                     current_image_count,
                 )
             });
-        if result.is_ok() {
+        if let Ok(completion) = &result {
+            self.note_served_reasoning_route(&request, &completion.response.model);
             // The request reached the provider, so the pixels it carried are
             // model-visible: record every pending screenshot delivery ticket
             // so the next identical capture is omitted instead of re-sent.
@@ -13005,6 +13429,7 @@ impl AIAgent {
     /// [`CompletionMetadata`] until the answer policy runs.
     fn assistant_message(source: &Message, metadata: CompletionMetadata) -> Message {
         let mut message = source.clone();
+        message.content = crate::dsml_markup::strip_dsml_markup(&message.content);
         message.role = Role::Assistant;
         message.tool_call_id = None;
         message.name = None;
@@ -13087,6 +13512,7 @@ impl AIAgent {
         (interceptor_call, plan_gate): (&ToolCall, Option<&PlanModeGate>),
         (delegation_depth, max_delegation_depth): (usize, usize),
         cancel: &mut watch::Receiver<bool>,
+        wait_cancel: &watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
         if let Some(gate) = plan_gate {
@@ -13112,6 +13538,7 @@ impl AIAgent {
             delegation_depth,
             max_delegation_depth,
             cancel,
+            wait_cancel,
             checkpoint_state,
         )
         .await
@@ -13173,6 +13600,7 @@ impl AIAgent {
         delegation_depth: usize,
         max_delegation_depth: usize,
         mut cancel: watch::Receiver<bool>,
+        wait_cancel: watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<(Message, bool)> {
         let started = Instant::now();
@@ -13213,6 +13641,7 @@ impl AIAgent {
                 (interceptor_call, plan_gate),
                 (delegation_depth, max_delegation_depth),
                 &mut cancel,
+                &wait_cancel,
                 checkpoint_state,
             )
             .await;
@@ -13432,6 +13861,7 @@ impl AIAgent {
         delegation_depth: usize,
         max_delegation_depth: usize,
         cancel: &mut watch::Receiver<bool>,
+        wait_cancel: &watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
         Self::ensure_not_cancelled(cancel)?;
@@ -13479,6 +13909,7 @@ impl AIAgent {
                     delegation_depth,
                     max_delegation_depth,
                     cancel,
+                    wait_cancel,
                     approved.as_ref(),
                     checkpoint_state,
                 )
@@ -13518,6 +13949,7 @@ impl AIAgent {
                     delegation_depth,
                     max_delegation_depth,
                     cancel,
+                    wait_cancel,
                     checkpoint_state,
                 )
                 .await;
@@ -13535,6 +13967,7 @@ impl AIAgent {
                     delegation_depth,
                     max_delegation_depth,
                     cancel,
+                    wait_cancel,
                     approved.as_ref(),
                     checkpoint_state,
                 )
@@ -13555,6 +13988,7 @@ impl AIAgent {
                     delegation_depth,
                     max_delegation_depth,
                     cancel,
+                    wait_cancel,
                     checkpoint_state,
                 )
                 .await
@@ -13576,6 +14010,7 @@ impl AIAgent {
         delegation_depth: usize,
         max_delegation_depth: usize,
         cancel: &mut watch::Receiver<bool>,
+        wait_cancel: &watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
         if self.is_preapproved_active(session_id) {
@@ -13641,6 +14076,7 @@ impl AIAgent {
             delegation_depth,
             max_delegation_depth,
             cancel,
+            wait_cancel,
             approved.as_ref(),
             checkpoint_state,
         )
@@ -13660,6 +14096,7 @@ impl AIAgent {
         delegation_depth: usize,
         max_delegation_depth: usize,
         cancel: &mut watch::Receiver<bool>,
+        wait_cancel: &watch::Receiver<bool>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
         if self.is_preapproved_active(session_id) {
@@ -13733,6 +14170,7 @@ impl AIAgent {
             delegation_depth,
             max_delegation_depth,
             cancel,
+            wait_cancel,
             approved.as_ref(),
             checkpoint_state,
         )
@@ -14072,9 +14510,56 @@ impl AIAgent {
         }
     }
 
+    async fn admit_preview_tool(
+        &self,
+        session_id: &SessionId,
+        call: &ToolCall,
+        cancel: &watch::Receiver<bool>,
+    ) -> HermesResult<PreviewToolAdmission> {
+        if !is_browser_preview_tool(&call.name) {
+            return Ok(PreviewToolAdmission::NotRequired);
+        }
+        if browser_caller_stopped(cancel) {
+            return Err(Self::cancelled_error());
+        }
+        let bridge =
+            self.preview_bridge(session_id)
+                .unwrap_or_else(|| crate::delegate::PreviewBridge {
+                    session_id: session_id.as_str().to_owned(),
+                    worker_id: session_id.as_str().to_owned(),
+                    profile_home: self.config.home.root().to_string_lossy().into_owned(),
+                    allow_saved_logins: false,
+                });
+        if !bridge.allow_saved_logins && uses_saved_login_or_vault(call) {
+            return Ok(PreviewToolAdmission::Denied(
+                "saved-login and vault browser actions are not available to delegated preview workers",
+            ));
+        }
+        let semaphore = {
+            let mut locks = match self.preview_locks.lock() {
+                Ok(locks) => locks,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            Arc::clone(
+                locks
+                    .entry(bridge.session_id)
+                    .or_insert_with(|| Arc::new(Semaphore::new(1))),
+            )
+        };
+        let mut waiting = cancel.clone();
+        let permit = Self::await_with_cancel(&mut waiting, semaphore.acquire_owned())
+            .await?
+            .map_err(|_| HermesError::Conflict("preview serialization lock closed".to_owned()))?;
+        if browser_caller_stopped(cancel) {
+            return Err(Self::cancelled_error());
+        }
+        Ok(PreviewToolAdmission::Ready(permit))
+    }
+
     /// Execute a tool with a fresh `Yolo` registry guard: the agent-level
     /// approval engine is the sole interactive gate, while configured deny
     /// patterns still fail closed inside the registry.
+    #[allow(clippy::too_many_arguments)]
     async fn run_registered_tool(
         &self,
         session_id: &SessionId,
@@ -14082,18 +14567,24 @@ impl AIAgent {
         delegation_depth: usize,
         max_delegation_depth: usize,
         cancel: &watch::Receiver<bool>,
+        wait_cancel: &watch::Receiver<bool>,
         connector_approval: Option<&ConnectorExecutionApproval>,
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<ToolResult> {
-        // Cancellation wins over one-shot grant consumption: a call that is
-        // already dead must never burn a connector grant or prepared approval.
+        // Hard turn cancellation wins over one-shot grant consumption. A batch
+        // redirect is visible only through the wait-aware tool context.
         Self::ensure_not_cancelled(cancel)?;
+        let _preview_permit = match self.admit_preview_tool(session_id, call, cancel).await? {
+            PreviewToolAdmission::NotRequired => None,
+            PreviewToolAdmission::Denied(reason) => return Ok(ToolResult::err(reason.to_owned())),
+            PreviewToolAdmission::Ready(permit) => Some(permit),
+        };
         let context = self.build_tool_context(
             session_id,
             call,
             delegation_depth,
             max_delegation_depth,
-            cancel,
+            wait_cancel,
         )?;
         // Race the checkpoint capture against cancellation so a stop cannot
         // strand the turn between an approved mutation and its snapshot.
@@ -15252,6 +15743,54 @@ fn is_mutating_tool(name: &str) -> bool {
     )
 }
 
+fn is_browser_preview_tool(name: &str) -> bool {
+    matches!(
+        hermes_tools::canonical_tool_name(name),
+        "browser"
+            | "browser_exec"
+            | "browser_navigate"
+            | "computer_use"
+            | "annotate_preview"
+            | "desktop_preview"
+            | "drive_preview"
+    )
+}
+
+fn browser_caller_stopped(cancel: &watch::Receiver<bool>) -> bool {
+    *cancel.borrow()
+}
+
+fn saved_login_field(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(_) => true,
+    }
+}
+
+fn uses_saved_login_or_vault(call: &ToolCall) -> bool {
+    if call.name.eq_ignore_ascii_case("browser_vault")
+        || call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|action| {
+                let action = action.trim().to_ascii_lowercase();
+                action.contains("vault") || action.contains("login")
+            })
+    {
+        return true;
+    }
+    [
+        "saved_login",
+        "use_saved_login",
+        "use_saved_logins",
+        "vault",
+    ]
+    .into_iter()
+    .any(|field| saved_login_field(call.arguments.get(field)))
+}
+
 /// Whether blanket session approval must never bypass a fresh policy evaluation.
 ///
 /// Upstream aliases are normalized first so `execute_code`, `cronjob_manage`,
@@ -16121,15 +16660,18 @@ fn spawn_stream_forwarder(
 ) -> tokio::task::JoinHandle<bool> {
     tokio::spawn(async move {
         let mut emitted_any = false;
+        let mut scrubber = crate::dsml_markup::StreamingDsmlScrubber::new();
         while let Some(chunk) = receiver.recv().await {
             emitted_any = true;
             saw_any_stream_frame.store(true, Ordering::Relaxed);
+            agent.start_ollama_served_probe(&session_id, &agent.current_model());
             match chunk {
                 StreamChunk::TextDelta(delta) => {
+                    let delta = scrubber.feed(&delta);
                     if !delta.is_empty() {
                         saw_stream_output.store(true, Ordering::Relaxed);
+                        agent.emit_for_session(&session_id, AgentEvent::TextDelta { delta });
                     }
-                    agent.emit_for_session(&session_id, AgentEvent::TextDelta { delta });
                 }
                 StreamChunk::ReasoningDelta(delta) => {
                     if !delta.is_empty() {
@@ -16157,6 +16699,11 @@ fn spawn_stream_forwarder(
                 }
                 StreamChunk::Done { .. } => {}
             }
+        }
+        let tail = scrubber.flush();
+        if !tail.is_empty() {
+            saw_stream_output.store(true, Ordering::Relaxed);
+            agent.emit_for_session(&session_id, AgentEvent::TextDelta { delta: tail });
         }
         emitted_any
     })
@@ -16555,6 +17102,7 @@ mod tests {
                     0,
                     2,
                     &cancel_receiver,
+                    &cancel_receiver,
                     None,
                     &mut checkpoint_state,
                 )
@@ -16617,8 +17165,17 @@ mod tests {
 
         // The operator stops the turn while the prompt is on screen; even a
         // racing `ApproveSession` answer must not persist a grant or run.
+        let wait_cancel = cancel.clone();
         let error = agent
-            .execute_with_approval(&session, &call, 0, 2, &mut cancel, &mut checkpoint_state)
+            .execute_with_approval(
+                &session,
+                &call,
+                0,
+                2,
+                &mut cancel,
+                &wait_cancel,
+                &mut checkpoint_state,
+            )
             .await
             .unwrap_err();
 
@@ -16698,6 +17255,7 @@ mod tests {
                     &call,
                     0,
                     2,
+                    cancel_receiver.clone(),
                     cancel_receiver,
                     &mut checkpoint_state,
                 )
@@ -16807,6 +17365,7 @@ mod tests {
                     &call,
                     0,
                     2,
+                    cancel_receiver.clone(),
                     cancel_receiver,
                     &mut checkpoint_state,
                 )
@@ -17149,6 +17708,61 @@ mod tests {
             connector_session_grant_key("patch", None),
             Some("patch".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn inherited_preview_bridge_refuses_saved_login_and_vault_calls() {
+        let (agent, _dir) = agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let parent = agent.new_session("preview parent", "test").unwrap();
+        let child = SessionId("preview-child".to_owned());
+        let bridge = agent.preview_bridge_for_delegated_child(&parent.id, &child);
+        agent.lock_preview_bridges().insert(child.clone(), bridge);
+
+        for (name, arguments) in [
+            ("browser_vault", serde_json::json!({})),
+            ("browser", serde_json::json!({"action": "fill_saved_login"})),
+            ("browser", serde_json::json!({"use_saved_logins": true})),
+        ] {
+            let call = ToolCall {
+                id: "vault-call".to_owned(),
+                name: name.to_owned(),
+                arguments,
+            };
+            let admission = agent
+                .admit_preview_tool(&child, &call, &watch::channel(false).1)
+                .await
+                .unwrap();
+            assert!(matches!(
+                admission,
+                super::PreviewToolAdmission::Denied(reason) if reason.contains("saved-login")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_child_without_a_cached_bridge_refuses_saved_logins() {
+        let (agent, _dir) = agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let parent = agent.new_session("preview parent", "test").unwrap();
+        let child = agent
+            .create_child_session("restored preview child", "test", &parent.id)
+            .unwrap();
+        assert_eq!(child.parent_session_id.as_ref(), Some(&parent.id));
+        assert!(!agent.lock_preview_bridges().contains_key(&child.id));
+        let call = ToolCall {
+            id: "restored-vault-call".to_owned(),
+            name: "browser".to_owned(),
+            arguments: serde_json::json!({"action": "fill_saved_login"}),
+        };
+
+        let admission = agent
+            .admit_preview_tool(&child.id, &call, &watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            admission,
+            super::PreviewToolAdmission::Denied(reason) if reason.contains("saved-login")
+        ));
     }
 
     #[test]
@@ -19372,8 +19986,17 @@ mod tests {
             landed_writes: &mut landed_writes,
             effect_disposition: None,
         };
+        let wait_cancel = cancel.clone();
         agent
-            .execute_with_approval(session_id, call, 0, 2, &mut cancel, &mut state)
+            .execute_with_approval(
+                session_id,
+                call,
+                0,
+                2,
+                &mut cancel,
+                &wait_cancel,
+                &mut state,
+            )
             .await
     }
 
@@ -20044,7 +20667,7 @@ mod tests {
             effect_disposition: None,
         };
         agent
-            .run_registered_tool(session_id, &call, 0, 2, &cancel, None, &mut state)
+            .run_registered_tool(session_id, &call, 0, 2, &cancel, &cancel, None, &mut state)
             .await
     }
 
@@ -20626,7 +21249,7 @@ mod tests {
                     "action": "screenshot",
                     "full_page": false,
                     "mime_type": "image/png",
-                    "image_base64": "aGVsbG8gc2NyZWVu",
+                    "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
                     "screenshot_delivery_pending": true,
                     "screenshot_delivery_ticket": format!("ticket-{frame}"),
                 })
@@ -20637,7 +21260,7 @@ mod tests {
             Ok(result.with_native_image(
                 hermes_core::ImageInput {
                     media_type: "image/png".to_owned(),
-                    data_base64: "aGVsbG8gc2NyZWVu".to_owned(),
+                    data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned(),
                     detail: None,
                 },
                 format!("{frame}.png"),
@@ -20857,8 +21480,20 @@ mod tests {
             confirmations: Arc::clone(&confirmations),
             delivered_frames: Arc::default(),
         }));
-        let mut config = HermesConfig::default();
+        let mut config = HermesConfig {
+            provider: "mock".to_owned(),
+            model: "mock-model".to_owned(),
+            ..HermesConfig::default()
+        };
         config.approval.mode = ApprovalMode::Yolo;
+        config
+            .agent
+            .upstream
+            .insert("image_input_mode".to_owned(), serde_json::json!("native"));
+        config.agent.upstream.insert(
+            "supports_vision_tool_messages".to_owned(),
+            serde_json::json!(true),
+        );
         let batch = completed_tool_calls(vec![ToolCall {
             id: "call_shot".to_owned(),
             name: "computer_use".to_owned(),
@@ -20903,8 +21538,20 @@ mod tests {
             confirmations: Arc::clone(&confirmations),
             delivered_frames: Arc::clone(&delivered_frames),
         }));
-        let mut config = HermesConfig::default();
+        let mut config = HermesConfig {
+            provider: "mock".to_owned(),
+            model: "mock-model".to_owned(),
+            ..HermesConfig::default()
+        };
         config.approval.mode = ApprovalMode::Yolo;
+        config
+            .agent
+            .upstream
+            .insert("image_input_mode".to_owned(), serde_json::json!("native"));
+        config.agent.upstream.insert(
+            "supports_vision_tool_messages".to_owned(),
+            serde_json::json!(true),
+        );
         let capture = |id: &str, frame: &str| {
             completed_tool_calls(vec![ToolCall {
                 id: id.to_owned(),
@@ -20939,14 +21586,17 @@ mod tests {
         );
         {
             let mut limits = agent.image_count_limits.lock().unwrap();
-            let mut rejected = vec![Message::with_images(
-                "one image too many",
-                vec![hermes_core::ImageInput {
-                    media_type: "image/png".to_owned(),
-                    data_base64: "aGVsbG8gc2NyZWVu".to_owned(),
-                    detail: None,
-                }],
-            )];
+            let mut rejected = vec![
+                Message::with_images(
+                    "one image too many",
+                    vec![hermes_core::ImageInput {
+                        media_type: "image/png".to_owned(),
+                        data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned(),
+                        detail: None,
+                    }],
+                ),
+                Message::user("follow up"),
+            ];
             let learned = limits.learn_limit(
                 &route,
                 "At most 0 image(s) may be provided in one prompt.",
@@ -20982,9 +21632,13 @@ mod tests {
                 .filter(|message| message.name.as_deref() == Some("computer_use"))
                 .all(|message| message.images.is_empty())
         );
-        assert!(requests[5].messages.iter().any(|message| {
-            message.name.as_deref() == Some("computer_use") && !message.images.is_empty()
-        }));
+        let redelivered = requests[5]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.name.as_deref() == Some("computer_use"))
+            .unwrap();
+        assert_eq!(redelivered.images.len(), 1);
         let stored = agent.store.load_messages(&session.id).unwrap();
         let capture = stored
             .iter()
@@ -20992,7 +21646,7 @@ mod tests {
             .find(|message| message.name.as_deref() == Some("computer_use"))
             .unwrap();
         assert!(!capture.content.contains("screen unchanged"));
-        assert_eq!(capture.images.len(), 1);
+        assert!(capture.content.contains("ticket-frame-b"));
         assert_eq!(
             confirmations
                 .lock()
@@ -21000,7 +21654,7 @@ mod tests {
                 .iter()
                 .map(|(_, ticket)| ticket.as_str())
                 .collect::<Vec<_>>(),
-            ["ticket-frame-a", "ticket-frame-b", "ticket-frame-b"]
+            ["ticket-frame-a", "ticket-frame-b"]
         );
     }
 
@@ -21693,6 +22347,7 @@ mod tests {
                 0,
                 2,
                 watch::channel(false).1,
+                watch::channel(false).1,
                 &mut checkpoint_state,
             )
             .await
@@ -21877,6 +22532,7 @@ mod tests {
                 0,
                 2,
                 watch::channel(false).1,
+                watch::channel(false).1,
                 &mut checkpoint_state,
             )
             .await
@@ -22031,8 +22687,9 @@ mod tests {
             landed_writes: &mut landed_writes,
             effect_disposition: None,
         };
+        let wait_cancel = cancel.clone();
         let error = agent
-            .execute_with_approval(&session, &call, 0, 2, &mut cancel, &mut state)
+            .execute_with_approval(&session, &call, 0, 2, &mut cancel, &wait_cancel, &mut state)
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
@@ -22105,6 +22762,7 @@ mod tests {
                     &call_for_task,
                     0,
                     2,
+                    &cancel_receiver,
                     &cancel_receiver,
                     Some(approval_for_task.as_ref()),
                     &mut state,
@@ -25139,6 +25797,93 @@ mod tests {
         assert_eq!(requests[0].thinking_budget, Some(4_096));
     }
 
+    #[test]
+    fn live_reasoning_methods_preserve_user_choices_across_voice_and_fallbacks() {
+        let config = HermesConfig {
+            reasoning_effort: Some("persistent".to_owned()),
+            fallbacks: vec![FallbackProviderConfig {
+                model: Some("backup-model".to_owned()),
+                ..FallbackProviderConfig::default()
+            }],
+            ..HermesConfig::default()
+        };
+        let (agent, _provider, _dir) =
+            agent_with_recorded_provider(config.clone(), ToolRegistry::new(), Vec::new());
+        assert_eq!(
+            agent.current_reasoning_effort().as_deref(),
+            Some("persistent")
+        );
+
+        agent.begin_fallback_reasoning(None);
+        agent.set_reasoning_effort(Some("none".to_owned()));
+        agent.begin_fallback_reasoning(Some("minimal".to_owned()));
+        agent.begin_voice_reasoning_override(Some("low".to_owned()));
+        agent.end_voice_reasoning_override();
+        assert_eq!(agent.current_reasoning_effort().as_deref(), Some("minimal"));
+        agent.restore_primary_reasoning();
+        assert_eq!(agent.current_reasoning_effort().as_deref(), Some("none"));
+
+        agent.set_reasoning_effort(Some("persistent".to_owned()));
+        let request = ChatRequest {
+            model: config.model,
+            reasoning_effort: agent.current_reasoning_effort(),
+            ..ChatRequest::default()
+        };
+        agent.note_served_reasoning_route(&request, "backup-model");
+        assert_eq!(agent.current_reasoning_effort(), None);
+        agent.restore_primary_reasoning();
+        assert_eq!(
+            agent.current_reasoning_effort().as_deref(),
+            Some("persistent")
+        );
+    }
+
+    #[test]
+    fn ollama_served_context_probe_requires_explicit_num_ctx() {
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let build_agent = |home: HermesHome, config: HermesConfig| {
+            let background = Arc::new(super::BackgroundProcessRegistry::new(&workspace));
+            let skills = Arc::new(super::SkillManager::new(&home, Vec::new()));
+            AIAgent::new(
+                AgentConfig {
+                    config,
+                    context_window: 32_768,
+                    workspace_root: workspace.clone(),
+                    home,
+                },
+                Arc::new(MockProvider::new(Vec::new())),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(StateStore::open_in_memory().unwrap()),
+                skills,
+                Arc::new(SecretScope::in_memory()),
+                Arc::new(AllowAllApprovalHandler),
+                Arc::new(NullTerminal),
+                background,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let path = home.config_file();
+        std::fs::write(&path, "").unwrap();
+        let config = HermesConfig::load(&path).unwrap();
+        let agent = build_agent(home.clone(), config);
+        assert_eq!(agent.requested_ollama_num_ctx(), None);
+
+        std::fs::write(
+            &path,
+            "model:\n  default: qwen2.5:7b\n  ollama_num_ctx: 8192\n",
+        )
+        .unwrap();
+        let config = HermesConfig::load(&path).unwrap();
+        assert!(!config.upstream.contains_key("model"));
+        let configured = build_agent(home, config);
+        assert_eq!(configured.requested_ollama_num_ctx(), Some(8_192));
+    }
+
     #[tokio::test]
     async fn one_shot_output_cap_is_consumed_once_without_overwriting_the_noted_reserve() {
         let config = HermesConfig {
@@ -26009,6 +26754,7 @@ mod tests {
                     },
                     0,
                     2,
+                    &watch::channel(false).1,
                     &watch::channel(false).1,
                     None,
                     &mut checkpoint_state,
@@ -26898,7 +27644,15 @@ mod tests {
         };
 
         let (message, ok) = agent
-            .execute_tool_call(&session, &call, 0, 2, cancel, &mut checkpoint_state)
+            .execute_tool_call(
+                &session,
+                &call,
+                0,
+                2,
+                cancel.clone(),
+                cancel,
+                &mut checkpoint_state,
+            )
             .await
             .unwrap();
 
@@ -27175,7 +27929,7 @@ mod tests {
                 effect_disposition: None,
             };
             let result = agent
-                .run_registered_tool(&session.id, &call, 0, 2, &cancel, None, &mut state)
+                .run_registered_tool(&session.id, &call, 0, 2, &cancel, &cancel, None, &mut state)
                 .await
                 .unwrap();
             assert!(!result.is_error, "{}", result.output);
@@ -27329,7 +28083,7 @@ mod tests {
             effect_disposition: None,
         };
         let (_message, ok) = agent
-            .execute_tool_call(session_id, &call, 0, 2, cancel, &mut state)
+            .execute_tool_call(session_id, &call, 0, 2, cancel.clone(), cancel, &mut state)
             .await
             .unwrap();
         (ok, landed_writes)
@@ -27858,6 +28612,129 @@ mod tests {
         assert_eq!(settled.last_prompt_tokens, None);
     }
 
+    #[tokio::test]
+    async fn rival_release_during_overflow_wait_allows_compaction_retry() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("overflow rival release", "test").unwrap();
+        assert!(
+            agent
+                .store
+                .try_acquire_compression_lock(&session.id, "rival", 60)
+                .unwrap()
+        );
+        let store = Arc::clone(&agent.store);
+        let session_id = session.id.clone();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = store.release_compression_lock(&session_id, "rival");
+        });
+        let mut guard = crate::TurnCompactionGuard::new();
+        let mut cancel = watch::channel(false).1;
+
+        let waited = agent
+            .wait_out_overflow_compaction_with_timeout(
+                &session.id,
+                &mut guard,
+                &mut cancel,
+                std::time::Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+
+        assert!(waited);
+        assert_eq!(guard.waits, 1);
+        release.await.unwrap();
+        assert_eq!(
+            agent.store.compression_lock_holder(&session.id).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rival_outlasting_overflow_wait_is_not_waited_out_twice() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("overflow rival timeout", "test").unwrap();
+        assert!(
+            agent
+                .store
+                .try_acquire_compression_lock(&session.id, "rival", 60)
+                .unwrap()
+        );
+        let mut guard = crate::TurnCompactionGuard::new();
+        let mut cancel = watch::channel(false).1;
+
+        let first = agent
+            .wait_out_overflow_compaction_with_timeout(
+                &session.id,
+                &mut guard,
+                &mut cancel,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let second = agent
+            .wait_out_overflow_compaction_with_timeout(
+                &session.id,
+                &mut guard,
+                &mut cancel,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap();
+
+        assert!(!first && !second);
+        assert_eq!(guard.waits, crate::compaction::MAX_COMPACTION_WAITS);
+        agent
+            .store
+            .release_compression_lock(&session.id, "rival")
+            .unwrap();
+    }
+
+    struct LastIterationOverflowProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for LastIterationOverflowProvider {
+        fn name(&self) -> &'static str {
+            "last-iteration-overflow"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_call_response("refund-tool", "missing_test_tool")),
+                1 => Err(HermesError::Provider(
+                    "prompt is too long: context length exceeded".to_owned(),
+                )),
+                _ => Ok(stop_response()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refunded_last_iteration_still_gets_the_answer_before_grace() {
+        let provider = Arc::new(LastIterationOverflowProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider.clone());
+        let session = agent.new_session("last iteration refund", "test").unwrap();
+
+        let outcome = agent
+            .run_turn_with_limit(&session.id, "overflow once", watch::channel(false).1, 2, 1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(outcome.iterations, 2);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    }
+
     async fn upsert_live_memory(
         agent: &AIAgent,
         session_id: &SessionId,
@@ -28323,7 +29200,7 @@ mod tests {
         let mut usage = super::TurnUsageState::default();
         agent.set_usage_anchor(&session.id, &mut usage, Some(&anchor), true);
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
-        assert_eq!(stored.provider, "mock");
+        assert_eq!(stored.provider, "openai");
         assert_eq!(stored.model, original_model);
 
         agent.set_model("fallback-model").unwrap();
@@ -28331,7 +29208,7 @@ mod tests {
         repriced.prompt_tokens = 900;
         agent.set_usage_anchor(&session.id, &mut usage, Some(&repriced), false);
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
-        assert_eq!(stored.provider, "mock");
+        assert_eq!(stored.provider, "openai");
         assert_eq!(stored.model, original_model);
         let persisted = agent
             .store

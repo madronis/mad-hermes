@@ -336,46 +336,122 @@ async fn run_chat_loaded(
             ))
         }
     } else {
-        // Interactive turns broker approval prompts through the shared handler
-        // so the TUI modal can answer them while the agent parks on the turn.
-        let approval = Arc::new(InteractiveApprovalHandler::new(Arc::clone(
-            &environment.secrets,
-        )));
-        let approval_handler: Arc<dyn hermes_agent::ApprovalHandler> =
-            Arc::clone(&approval) as Arc<dyn hermes_agent::ApprovalHandler>;
-        let runtime = environment
-            .build_agent_with_approval(cli, approval_handler)
-            .await?;
-        context.model = Some(runtime.agent.current_model());
-        context.fallbacks_configured = !runtime.config.fallbacks.is_empty();
-        let session = ensure_session(
-            &runtime.agent,
-            &runtime.store,
+        run_interactive_chat(
+            cli,
+            environment,
             session_id,
             title,
-            "cli",
-            false,
-        )?;
-        let state = initial_tui_state(
-            &environment.home,
-            &runtime.config,
-            cli.effective_no_color(),
-            &session,
-            &runtime.store,
-            environment.secrets.as_ref(),
-        )?;
-        let driver = Arc::new(AgentTuiDriver::new(
-            Arc::clone(&runtime.agent),
-            Arc::clone(&runtime.store),
-            approval,
-            Arc::clone(&environment.secrets),
-            session.id,
-        ));
-        // Interactive turns are driven inside the TUI loop, so tool side
-        // effects in a failed turn are unknown here: fail closed.
-        *tools_may_have_run = true;
-        hermes_tui::run_interactive_tui(state, driver).await
+            context,
+            tools_may_have_run,
+        )
+        .await
     }
+}
+
+type TuiCronPump = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<HermesResult<()>>,
+);
+
+async fn start_tui_cron_pump(
+    cli: &Cli,
+    environment: &Environment,
+    runtime: &AgentRuntime,
+) -> HermesResult<Option<TuiCronPump>> {
+    if !runtime
+        .store
+        .list_cron_jobs()
+        .is_ok_and(|jobs| !jobs.is_empty())
+    {
+        return Ok(None);
+    }
+    let (cron_runtime, cron_agent) = environment
+        .build_agent_with_cron(cli, Arc::new(DenyAllApprovalHandler))
+        .await?;
+    let cron_executor: Arc<dyn JobExecutor> = Arc::new(
+        AgentJobExecutor::new(&cron_runtime, cron_agent)
+            .with_session_authority(crate::app::shared_gateway_cron_session_authority()),
+    );
+    let scheduler = Arc::new(
+        CronScheduler::new(Arc::clone(&cron_runtime.store), 4, MissedRunPolicy::RunOnce)?
+            .with_hermes_home(&environment.home)
+            .with_secret_scope((*environment.secrets).clone())
+            .with_cron_config(&cron_runtime.config.cron)
+            .with_delivery_queue(Arc::new(
+                DeliveryQueue::open(&environment.home.root().join("delivery-queue"))?
+                    .with_secret_scope((*environment.secrets).clone()),
+            ))
+            .with_executor(Arc::clone(&cron_executor)),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let pump = tokio::spawn(async move {
+        scheduler
+            .run_loop(cron_executor, Duration::from_secs(5), shutdown_rx)
+            .await
+    });
+    Ok(Some((shutdown_tx, pump)))
+}
+
+async fn stop_tui_cron_pump(pump: Option<TuiCronPump>) {
+    if let Some((shutdown_tx, pump)) = pump {
+        shutdown_tx.send_replace(true);
+        pump.abort();
+        let _ = pump.await;
+    }
+}
+
+async fn run_interactive_chat(
+    cli: &Cli,
+    environment: &Environment,
+    session_id: Option<&str>,
+    title: Option<&str>,
+    context: &mut ChatErrorContext,
+    tools_may_have_run: &mut bool,
+) -> HermesResult<()> {
+    // Interactive turns broker approval prompts through the shared handler so
+    // the TUI modal can answer them while the agent parks on the turn.
+    let approval = Arc::new(InteractiveApprovalHandler::new(Arc::clone(
+        &environment.secrets,
+    )));
+    let approval_handler: Arc<dyn hermes_agent::ApprovalHandler> =
+        Arc::clone(&approval) as Arc<dyn hermes_agent::ApprovalHandler>;
+    let runtime = environment
+        .build_agent_with_approval(cli, approval_handler)
+        .await?;
+    context.model = Some(runtime.agent.current_model());
+    context.fallbacks_configured = !runtime.config.fallbacks.is_empty();
+    let session = ensure_session(
+        &runtime.agent,
+        &runtime.store,
+        session_id,
+        title,
+        "cli",
+        false,
+    )?;
+    let state = initial_tui_state(
+        &environment.home,
+        &runtime.config,
+        cli.effective_no_color(),
+        &session,
+        &runtime.store,
+        environment.secrets.as_ref(),
+    )?;
+    let driver = Arc::new(AgentTuiDriver::new(
+        Arc::clone(&runtime.agent),
+        Arc::clone(&runtime.store),
+        approval,
+        Arc::clone(&environment.secrets),
+        &session.id,
+    ));
+    // Interactive turns are driven inside the TUI loop, so tool side effects
+    // in a failed turn are unknown here: fail closed.
+    *tools_may_have_run = true;
+    // The same process must fire scheduled jobs through the shared authority
+    // for its `cron-job-<id>` viewers to receive their live frames.
+    let cron_pump = start_tui_cron_pump(cli, environment, &runtime).await?;
+    let outcome = hermes_tui::run_interactive_tui(state, driver).await;
+    stop_tui_cron_pump(cron_pump).await;
+    outcome
 }
 
 /// Whether an agent event proves that a tool call began or completed.
@@ -745,6 +821,7 @@ fn run_config_loaded(
             // another process survives this edit instead of being clobbered
             // by the copy captured at startup.
             let config_path = environment.home.config_file();
+            hermes_core::config::migrate_config_file(&config_path)?;
             hermes_core::config::user_config_edit(&config_path, |config| {
                 config.set_dot_path(dot_path, value)?;
                 Ok(())
@@ -772,7 +849,7 @@ fn run_migrate(cli: &Cli, command: &MigrateCommand, printer: &mut Printer<'_>) -
 }
 
 /// `hermes migrate xai`: diagnose and (with `--apply`) rewrite references to
-/// xAI models retired on May 15, 2026.
+/// xAI model retirements: diagnose and rewrite retired references.
 fn run_migrate_xai(
     cli: &Cli,
     apply: bool,
@@ -780,10 +857,7 @@ fn run_migrate_xai(
     no_backup: bool,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
-    use hermes_core::{
-        MIGRATION_GUIDE_URL, RETIREMENT_DATE, apply_migration, find_retired_xai_refs_in_file,
-        format_issue,
-    };
+    use hermes_core::{apply_migration, find_retired_xai_refs_in_file, format_issue, guide_urls};
 
     let home = resolve_home(cli)?;
     let config_path = home.config_file();
@@ -798,14 +872,15 @@ fn run_migrate_xai(
     if printer.json {
         let payload = json!({
             "migration": "xai",
-            "retirement_date": RETIREMENT_DATE,
-            "migration_guide": MIGRATION_GUIDE_URL,
+            "migration_guides": guide_urls(&issues),
             "config_path": config_path.display().to_string(),
             "issues": issues.iter().map(|issue| json!({
                 "path": issue.config_path,
                 "current_model": issue.current_model,
                 "replacement": issue.replacement,
                 "reasoning_effort": issue.reasoning_effort,
+                "retires_on": issue.retires_on,
+                "guide_url": issue.guide_url,
             })).collect::<Vec<_>>(),
             "rewriting": rewriting,
             "config_changed": result.as_ref().is_some_and(|outcome| outcome.config_changed),
@@ -818,9 +893,7 @@ fn run_migrate_xai(
         return printer.value(&payload);
     }
 
-    printer.line(&format!(
-        "xAI model retirement migration ({RETIREMENT_DATE})"
-    ))?;
+    printer.line("xAI model retirements")?;
     if issues.is_empty() {
         printer.line("No retired xAI models in config - nothing to migrate.")?;
         return Ok(());
@@ -832,7 +905,9 @@ fn run_migrate_xai(
     for issue in &issues {
         printer.line(&format!("- {}", format_issue(issue)))?;
     }
-    printer.line(&format!("Migration guide: {MIGRATION_GUIDE_URL}"))?;
+    for guide in guide_urls(&issues) {
+        printer.line(&format!("Migration guide: {guide}"))?;
+    }
     if !rewriting {
         printer.line("Dry-run mode - no changes written.")?;
         printer.line(&format!(
@@ -5620,7 +5695,10 @@ async fn serve_gateway_loaded(
     // The exact executor the cron pump uses must also be attached to the shared
     // scheduler so `POST /api/jobs/{id}/run` reuses the live cron agent instead
     // of failing with a missing-executor error.
-    let cron_executor: Arc<dyn JobExecutor> = Arc::new(AgentJobExecutor::new(&runtime, cron_agent));
+    let cron_executor: Arc<dyn JobExecutor> = Arc::new(
+        AgentJobExecutor::new(&runtime, cron_agent)
+            .with_session_authority(crate::app::shared_gateway_cron_session_authority()),
+    );
     let cron = Arc::new(build_gateway_cron_scheduler(
         Arc::clone(&runtime.store),
         &environment.home,
@@ -6824,6 +6902,7 @@ fn run_setup_loaded(cli: &Cli, printer: &mut Printer<'_>) -> HermesResult<()> {
     if config_created {
         HermesConfig::default().save_atomic(&home.config_file())?;
     } else {
+        hermes_core::config::migrate_config_file(&home.config_file())?;
         HermesConfig::load(&home.config_file())?;
     }
     let store = StateStore::open(&home.db_file())?;
@@ -7288,7 +7367,7 @@ mod gateway_supervision_tests {
         assert!(err.to_string().contains("telegram boom"), "{err}");
         assert!(*shutdown_rx.borrow());
 
-        // Case 2: telegram panics before shutdown.
+        // Case 2: telegram panics before shutdown (allow generous timeout for Windows PDB backtrace symbolization).
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server = spawn_cooperative(shutdown_rx.clone(), Duration::ZERO);
         let cron = spawn_cooperative(shutdown_rx.clone(), Duration::ZERO);
@@ -7296,7 +7375,7 @@ mod gateway_supervision_tests {
             panic!("telegram panic");
         }));
         let err = timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             run_gateway_supervised(
                 server,
                 cron,

@@ -8,6 +8,7 @@ pub mod cut_plan;
 pub mod decision;
 pub mod facts;
 pub mod guard;
+pub mod host_views;
 pub mod inflight_turn;
 pub mod mid_turn_replay;
 pub mod overflow_deferral;

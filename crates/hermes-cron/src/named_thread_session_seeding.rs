@@ -1314,7 +1314,7 @@ mod tests {
         assert!(outcome.preserved_existing);
         let conversation = ledger.conversation(&key).expect("stopped row remains");
         assert_eq!(conversation.activity_revision, 19);
-        assert!(conversation.transcript.is_empty());
+        assert_eq!(conversation.transcript.len(), 0);
     }
 
     #[test]

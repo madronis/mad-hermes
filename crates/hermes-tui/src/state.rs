@@ -152,6 +152,74 @@ const MAX_PENDING_DENIALS: usize = 256;
 const APPROVALS_USAGE: &str =
     "Usage: /approvals preapproved | off | disable | ask | safe | smart | yolo";
 
+/// Usage line shown when `/yolo` receives an argument it does not know.
+///
+/// A mistyped "off" must not toggle approvals off, so any argument outside
+/// `on` / `off` is answered with this text and changes nothing.
+const YOLO_USAGE: &str = "Usage: /yolo [on|off]";
+
+/// The `/reasoning` usage line, naming the valid argument forms.
+///
+/// Any argument outside one canonical effort level, one display setting, or
+/// the scope flags is answered with this text and changes nothing.
+fn reasoning_usage_line() -> String {
+    format!(
+        "Usage: /reasoning [--global|--session] <{}> | show | hide | full | clamp",
+        CANONICAL_REASONING_EFFORTS.join("|")
+    )
+}
+
+/// A `/reasoning` display setting: whether reasoning is shown, and whether an
+/// expanded block carries its full text or stays clamped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningDisplay {
+    /// Show reasoning blocks (`show`).
+    Show,
+    /// Hide reasoning blocks (`hide`).
+    Hide,
+    /// Show reasoning blocks without clamping their text (`full`).
+    Full,
+    /// Show reasoning blocks clamped to their line cap (`clamp`).
+    Clamp,
+}
+
+impl ReasoningDisplay {
+    /// Whether this setting keeps reasoning blocks visible.
+    #[must_use]
+    pub const fn shows(self) -> bool {
+        !matches!(self, Self::Hide)
+    }
+
+    /// Whether this setting lifts the reasoning line clamp.
+    #[must_use]
+    pub const fn full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// The status message the setting reports once applied.
+    #[must_use]
+    pub fn notice(self) -> String {
+        match self {
+            Self::Show => "Reasoning display ON.".to_owned(),
+            Self::Hide => "Reasoning display OFF.".to_owned(),
+            Self::Full => "Reasoning display ON (full text).".to_owned(),
+            Self::Clamp => "Reasoning display ON (clamped).".to_owned(),
+        }
+    }
+}
+
+/// The display setting a `/reasoning` value names, or `None` when it is not
+/// one.
+fn reasoning_display_setting(value: &str) -> Option<ReasoningDisplay> {
+    match value {
+        "show" => Some(ReasoningDisplay::Show),
+        "hide" => Some(ReasoningDisplay::Hide),
+        "full" => Some(ReasoningDisplay::Full),
+        "clamp" => Some(ReasoningDisplay::Clamp),
+        _ => None,
+    }
+}
+
 /// Maximum Unicode scalar values accepted for a `/fork <label>` argument.
 pub const MAX_FORK_LABEL_CHARS: usize = 120;
 
@@ -215,6 +283,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Show or change the active model",
     },
     SlashCommandSpec {
+        name: "/reasoning",
+        description: "Show or change the live reasoning effort",
+    },
+    SlashCommandSpec {
         name: "/skills",
         description: "Show information about available skills",
     },
@@ -249,6 +321,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/approvals",
         description: "Toggle preapproved-only approval behavior",
+    },
+    SlashCommandSpec {
+        name: "/yolo",
+        description: "Toggle yolo mode (per-session approvals)",
     },
     SlashCommandSpec {
         name: "/status",
@@ -686,6 +762,32 @@ pub enum UiAction {
     SetPlanMode(bool),
     /// Change the session-scoped preapproved-only approval behavior.
     Approvals(ApprovalsCommand),
+    /// Update the live session's reasoning effort through the driver's
+    /// `slash.exec` route (`/reasoning [--global|--session] <effort>`).
+    ///
+    /// The update reaches the live session's agent immediately, never a
+    /// slash-worker copy, so the very next turn uses the new effort. `global`
+    /// names the upstream `--global` scope, which persists the pick in the
+    /// profile configuration instead of the live session only.
+    SetReasoningEffort {
+        /// Canonical effort level the argument named.
+        effort: String,
+        /// Whether the argument spelled `--global`.
+        global: bool,
+    },
+    /// Apply a `/reasoning` display setting (`show`, `hide`, `full`, `clamp`).
+    ///
+    /// The display is this interface's own state: the command handler has
+    /// already applied it and reported the outcome, so the dispatcher has
+    /// nothing further to forward.
+    SetReasoningDisplay(ReasoningDisplay),
+    /// Set or toggle the live session's yolo approvals through the driver's
+    /// `slash.exec` route (`/yolo [on|off]`).
+    ///
+    /// `None` toggles the session's current approval state; `Some(true)` and
+    /// `Some(false)` set it explicitly. The update reaches the live session's
+    /// approval gate immediately, never a slash-worker copy.
+    SetSessionYolo(Option<bool>),
     /// Display active session, model, and mode status.
     ShowStatus,
     /// Display a summary of scheduled cron jobs.
@@ -787,6 +889,15 @@ pub struct AppState {
     pub show_sidebar: bool,
     /// Whether reasoning should be shown for newly committed entries.
     pub show_thinking: bool,
+    /// Reasoning effort the live session currently runs under, when known.
+    ///
+    /// Reported by the bare `/reasoning` form and kept current by every
+    /// successful live effort update (`/reasoning <effort>`,
+    /// `/model <model> --reasoning <level>`).
+    pub reasoning_effort: Option<String>,
+    /// Whether an expanded reasoning block carries its full text instead of
+    /// staying clamped to the line cap (`/reasoning full` vs `clamp`).
+    pub reasoning_full: bool,
     /// Known child-agent lifecycle rows.
     pub subagents: Vec<SubagentItem>,
     /// Session metadata used by the picker and sidebar.
@@ -868,6 +979,8 @@ impl AppState {
             slash_submit_images: None,
             show_sidebar: true,
             show_thinking: false,
+            reasoning_effort: None,
+            reasoning_full: false,
             subagents: Vec::new(),
             sessions: Vec::new(),
             modal: ModalKind::None,
@@ -1527,6 +1640,7 @@ impl AppState {
                 }
                 self.approval_drawn_at = None;
                 self.session_id = session_id;
+                self.reasoning_effort = None;
                 // A replaced session owns its own title; never keep an older
                 // session's cached title, and normalize untrusted title text
                 // (including bidi/control marks) before it reaches a renderer.
@@ -2356,7 +2470,7 @@ impl AppState {
         }
     }
 
-    fn execute_slash_command(&mut self, input: &str) -> Option<UiAction> {
+    pub(crate) fn execute_slash_command(&mut self, input: &str) -> Option<UiAction> {
         let mut parts = input.trim().splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or("").to_ascii_lowercase();
         let arguments = parts.next().map_or("", str::trim);
@@ -2436,6 +2550,8 @@ impl AppState {
             "/fork" => self.handle_fork_command(arguments),
             "/plan" => self.handle_plan_command(arguments),
             "/approvals" => self.handle_approvals_command(arguments),
+            "/reasoning" => self.handle_reasoning_command(arguments),
+            "/yolo" => self.handle_yolo_command(arguments),
             "/status" => self.no_arg_action(arguments, "/status", UiAction::ShowStatus),
             "/cron" => self.no_arg_action(arguments, "/cron", UiAction::ShowCron),
             "/hooks" => self.no_arg_action(arguments, "/hooks", UiAction::ShowHooks),
@@ -2554,6 +2670,115 @@ impl AppState {
                 None
             }
         }
+    }
+
+    /// `/reasoning` changes the LIVE session's reasoning settings.
+    ///
+    /// The bare form only reports the current effort and display state and
+    /// issues no action. Valid arguments are one canonical effort level -
+    /// optionally scoped with `--global` or `--session` - or one display
+    /// setting (`show`, `hide`, `full`, `clamp`). Any argument outside those
+    /// forms, including an unknown flag, is answered with the usage text and
+    /// changes nothing: an unknown level is never silently applied to the
+    /// session.
+    fn handle_reasoning_command(&mut self, arguments: &str) -> Option<UiAction> {
+        let tokens: Vec<String> = arguments
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if tokens.is_empty() {
+            self.announce_reasoning_settings();
+            return None;
+        }
+        let mut global = false;
+        let mut session = false;
+        let mut values = Vec::new();
+        for token in &tokens {
+            match token.as_str() {
+                "--global" if !global => global = true,
+                "--session" if !session => session = true,
+                // A repeated scope flag or any unknown flag is refused before
+                // anything is read as a value.
+                value if value.starts_with('-') => {
+                    self.set_status("warn", reasoning_usage_line());
+                    return None;
+                }
+                value => values.push(value.to_owned()),
+            }
+        }
+        if global && session {
+            // The two scopes contradict each other; upstream applies one, so
+            // the ambiguous spelling is refused instead of guessed.
+            self.set_status("warn", reasoning_usage_line());
+            return None;
+        }
+        let [value] = values.as_slice() else {
+            self.set_status("warn", reasoning_usage_line());
+            return None;
+        };
+        if let Some(display) = reasoning_display_setting(value) {
+            // The display is this interface's own state; a scope flag cannot
+            // redirect it, so the flag is accepted and the setting applies
+            // here.
+            self.apply_reasoning_display(display);
+            return Some(UiAction::SetReasoningDisplay(display));
+        }
+        if !CANONICAL_REASONING_EFFORTS.contains(&value.as_str()) {
+            self.set_status("warn", reasoning_usage_line());
+            return None;
+        }
+        Some(UiAction::SetReasoningEffort {
+            effort: value.to_owned(),
+            global,
+        })
+    }
+
+    /// Report the live reasoning settings the bare `/reasoning` form shows.
+    fn announce_reasoning_settings(&mut self) {
+        let effort = self
+            .reasoning_effort
+            .clone()
+            .unwrap_or_else(|| "default (unset)".to_owned());
+        let display = if self.show_thinking { "on" } else { "off" };
+        let full = if self.reasoning_full {
+            "full"
+        } else {
+            "clamped"
+        };
+        self.set_status(
+            "info",
+            format!(
+                "Reasoning effort: {effort}. Display: {display}, {full}. {}",
+                reasoning_usage_line()
+            ),
+        );
+    }
+
+    /// Apply one `/reasoning` display setting to the live interface state.
+    fn apply_reasoning_display(&mut self, display: ReasoningDisplay) {
+        self.show_thinking = display.shows();
+        self.reasoning_full = display.full();
+        self.set_status("info", display.notice());
+    }
+
+    /// `/yolo` changes the LIVE session's per-session approvals.
+    ///
+    /// The bare form toggles; `on` and `off` set the mode explicitly. A
+    /// mistyped argument - "of" above all - is answered with the usage text
+    /// and changes nothing: approvals are never silently toggled by an
+    /// argument the command does not know.
+    fn handle_yolo_command(&mut self, arguments: &str) -> Option<UiAction> {
+        let value = arguments.trim().to_ascii_lowercase();
+        if !value.is_empty() && value != "on" && value != "off" {
+            self.set_status("warn", YOLO_USAGE);
+            return None;
+        }
+        let enabled = match value.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        Some(UiAction::SetSessionYolo(enabled))
     }
 
     fn announce_plan_mode(&mut self) {
@@ -3965,6 +4190,203 @@ mod tests {
         }
     }
 
+    #[test]
+    fn yolo_slash_command_lists_autocompletes_and_parses_arguments() {
+        // Catalog listing and composer autocomplete expose the command.
+        assert!(SLASH_COMMANDS.iter().any(|spec| spec.name == "/yolo"));
+        let filtered = AppState::filtered_commands("/yolo");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "/yolo");
+
+        let mut state = test_state();
+        assert_eq!(
+            state.execute_slash_command("/yolo"),
+            Some(UiAction::SetSessionYolo(None))
+        );
+        assert_eq!(
+            state.execute_slash_command("/yolo on"),
+            Some(UiAction::SetSessionYolo(Some(true)))
+        );
+        assert_eq!(
+            state.execute_slash_command("/yolo off"),
+            Some(UiAction::SetSessionYolo(Some(false)))
+        );
+        assert_eq!(
+            state.execute_slash_command("/yolo OFF"),
+            Some(UiAction::SetSessionYolo(Some(false)))
+        );
+        // Valid arguments dispatch without raising a banner.
+        assert_eq!(state.status_banner, None);
+
+        // Completion keeps a trailing space for the argument.
+        state.composer = "/yolo".to_owned();
+        state.refresh_slash_suggestions();
+        assert_eq!(state.slash_suggestions.len(), 1);
+        state.accept_slash_suggestion(true);
+        assert_eq!(state.composer, "/yolo ");
+    }
+
+    #[test]
+    fn a_mistyped_yolo_argument_answers_usage_and_changes_nothing() {
+        let mut state = test_state();
+        for input in ["/yolo of", "/yolo OFFF", "/yolo no", "/yolo on off"] {
+            assert_eq!(state.execute_slash_command(input), None, "{input}");
+            assert_eq!(
+                state
+                    .status_banner
+                    .as_ref()
+                    .map(|(level, _)| level.as_str()),
+                Some("warn"),
+                "{input}"
+            );
+            assert_eq!(
+                state
+                    .status_banner
+                    .as_ref()
+                    .map(|(_, message)| message.as_str()),
+                Some(YOLO_USAGE),
+                "{input}"
+            );
+            state.status_banner = None;
+        }
+    }
+
+    #[test]
+    fn reasoning_slash_command_lists_and_dispatches_canonical_efforts() {
+        // Catalog listing and composer autocomplete expose the command.
+        assert!(SLASH_COMMANDS.iter().any(|spec| spec.name == "/reasoning"));
+        let filtered = AppState::filtered_commands("/reasoning");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "/reasoning");
+
+        let mut state = test_state();
+        for level in CANONICAL_REASONING_EFFORTS {
+            assert_eq!(
+                state.execute_slash_command(&format!("/reasoning {level}")),
+                Some(UiAction::SetReasoningEffort {
+                    effort: (*level).to_owned(),
+                    global: false,
+                }),
+                "{level}"
+            );
+        }
+        assert_eq!(state.status_banner, None);
+    }
+
+    #[test]
+    fn reasoning_scope_flags_and_display_settings_dispatch_the_upstream_forms() {
+        let mut state = test_state();
+        assert_eq!(
+            state.execute_slash_command("/reasoning --global high"),
+            Some(UiAction::SetReasoningEffort {
+                effort: "high".to_owned(),
+                global: true,
+            })
+        );
+        assert_eq!(
+            state.execute_slash_command("/reasoning --session low"),
+            Some(UiAction::SetReasoningEffort {
+                effort: "low".to_owned(),
+                global: false,
+            })
+        );
+        assert_eq!(
+            state.execute_slash_command("/reasoning --GLOBAL High"),
+            Some(UiAction::SetReasoningEffort {
+                effort: "high".to_owned(),
+                global: true,
+            })
+        );
+        // Display settings apply to the interface's own state and report it.
+        assert_eq!(
+            state.execute_slash_command("/reasoning show"),
+            Some(UiAction::SetReasoningDisplay(ReasoningDisplay::Show))
+        );
+        assert!(state.show_thinking);
+        assert!(!state.reasoning_full);
+        assert_eq!(
+            state.execute_slash_command("/reasoning hide"),
+            Some(UiAction::SetReasoningDisplay(ReasoningDisplay::Hide))
+        );
+        assert!(!state.show_thinking);
+        assert_eq!(
+            state.execute_slash_command("/reasoning full"),
+            Some(UiAction::SetReasoningDisplay(ReasoningDisplay::Full))
+        );
+        assert!(state.show_thinking);
+        assert!(state.reasoning_full);
+        assert_eq!(
+            state.execute_slash_command("/reasoning clamp"),
+            Some(UiAction::SetReasoningDisplay(ReasoningDisplay::Clamp))
+        );
+        assert!(state.show_thinking);
+        assert!(!state.reasoning_full);
+        // Valid arguments raise no warning banner.
+        assert_eq!(
+            state
+                .status_banner
+                .as_ref()
+                .map(|(level, _)| level.as_str()),
+            Some("info")
+        );
+    }
+
+    #[test]
+    fn a_mistyped_reasoning_argument_answers_usage_and_changes_nothing() {
+        let mut state = test_state();
+        let usage = reasoning_usage_line();
+        for input in [
+            "/reasoning hihg",
+            "/reasoning high med",
+            "/reasoning bogus",
+            "/reasoning --bogus high",
+            "/reasoning --global",
+            "/reasoning --global --session high",
+            "/reasoning --global high low",
+            "/reasoning -high",
+        ] {
+            assert_eq!(state.execute_slash_command(input), None, "{input}");
+            assert_eq!(
+                state
+                    .status_banner
+                    .as_ref()
+                    .map(|(level, _)| level.as_str()),
+                Some("warn"),
+                "{input}"
+            );
+            assert_eq!(
+                state
+                    .status_banner
+                    .as_ref()
+                    .map(|(_, message)| message.as_str()),
+                Some(usage.as_str()),
+                "{input}"
+            );
+            state.status_banner = None;
+        }
+        assert_eq!(state.reasoning_effort, None);
+    }
+
+    #[test]
+    fn bare_reasoning_reports_the_live_settings_and_issues_no_action() {
+        let mut state = test_state();
+        state.reasoning_effort = Some("high".to_owned());
+        state.show_thinking = true;
+        assert_eq!(state.execute_slash_command("/reasoning"), None);
+        let (_, message) = state.status_banner.clone().unwrap();
+        assert!(message.contains("high"), "{message}");
+        assert!(message.contains("on"), "{message}");
+        assert!(message.contains("clamped"), "{message}");
+        assert_eq!(state.reasoning_effort, Some("high".to_owned()));
+
+        // The full-text state is reported in the same line.
+        state.reasoning_full = true;
+        state.status_banner = None;
+        assert_eq!(state.execute_slash_command("/reasoning"), None);
+        let (_, message) = state.status_banner.clone().unwrap();
+        assert!(message.contains("full"), "{message}");
+    }
+
     fn load_test_catalog() -> hermes_core::I18nCatalog {
         let dir = tempfile::tempdir().unwrap();
         let home = hermes_core::HermesHome::new(dir.path().join("home"), "default").unwrap();
@@ -4455,7 +4877,7 @@ mod tests {
             Some(UiAction::SubmitPrompt(prompt)) => assert_eq!(prompt, text.trim()),
             other => panic!("a collapsed slash paste must be sent as a prompt: {other:?}"),
         }
-        assert!(state.pasted_texts.is_empty());
+        assert_eq!(state.pasted_texts.len(), 0);
     }
 
     #[test]
@@ -4535,7 +4957,7 @@ mod tests {
 
         assert!(!decision.collapse);
         assert!(decision.label.is_none());
-        assert!(state.pasted_texts.is_empty());
+        assert_eq!(state.pasted_texts.len(), 0);
         assert!(!state.composer.contains("[Pasted text"));
         assert_eq!(
             state.composer, before,

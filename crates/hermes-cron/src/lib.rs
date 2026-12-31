@@ -14,6 +14,7 @@ pub mod plugin_sdk;
 pub mod redelivery;
 pub mod routine_offer;
 pub mod scheduler;
+pub mod session_events;
 pub mod session_notes;
 pub mod skill_prompt;
 pub mod store;
@@ -54,6 +55,11 @@ pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
     JobFuture, MAX_CRON_SPREAD_SECS, MissedRunPolicy, cron_spread_offset_secs, effective_due_at,
     validate_cron_spread_secs, validate_platform_charset, validate_target_format,
+};
+pub use session_events::{
+    CronAgentStreams, CronDisplayConfig, CronSessionEventHost, CronSessionEventWire,
+    CronSessionExecution, LiveCronSession, SessionEventAuthority, SessionEventKind,
+    wire_cron_session_events,
 };
 pub use skill_prompt::{
     CronJobPromptError, CronSkillPromptEntry, CronSkillPromptError, CronUserPromptError,

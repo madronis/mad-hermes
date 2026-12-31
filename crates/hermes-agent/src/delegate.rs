@@ -68,6 +68,57 @@ pub const DELEGATE_FROM_METADATA_KEY: &str = "_delegate_from";
 /// Durable session-metadata key naming a delegated child's stable subagent id.
 pub const SUBAGENT_ID_METADATA_KEY: &str = "subagent_id";
 
+/// Route of one in-app preview request through the pane shared by a chat and
+/// its delegated workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewBridge {
+    /// Root chat session whose pane receives the request.
+    pub session_id: String,
+    /// Worker that initiated this particular request.
+    pub worker_id: String,
+    /// Profile whose page state and saved-login rules apply.
+    pub profile_home: String,
+    /// Whether saved-login filling may use this bridge. Delegated workers are
+    /// always denied that credential path.
+    pub allow_saved_logins: bool,
+}
+
+impl PreviewBridge {
+    fn metadata(&self) -> impl Iterator<Item = (String, Value)> {
+        [
+            (
+                "_preview_session_id".to_owned(),
+                Value::String(self.session_id.clone()),
+            ),
+            (
+                "_preview_worker_id".to_owned(),
+                Value::String(self.worker_id.clone()),
+            ),
+            (
+                "_preview_profile".to_owned(),
+                Value::String(self.profile_home.clone()),
+            ),
+            (
+                "_preview_allow_saved_logins".to_owned(),
+                Value::Bool(self.allow_saved_logins),
+            ),
+        ]
+        .into_iter()
+    }
+
+    pub(crate) fn from_metadata(
+        metadata: &serde_json::Map<String, Value>,
+        worker_id: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            session_id: metadata.get("_preview_session_id")?.as_str()?.to_owned(),
+            worker_id: worker_id.to_owned(),
+            profile_home: metadata.get("_preview_profile")?.as_str()?.to_owned(),
+            allow_saved_logins: false,
+        })
+    }
+}
+
 /// Who a delegated child or detached fork is, bound once while the child session is created.
 ///
 /// The builder resolves every identity fact from its parent first, then hands one frozen
@@ -101,6 +152,8 @@ pub struct ChildIdentity {
     pub turn_origin: Option<String>,
     /// Parent session the child's row is marked as delegated from.
     pub delegated_from: Option<String>,
+    /// Shared in-app preview route inherited from the root chat.
+    pub preview_bridge: Option<PreviewBridge>,
 }
 
 impl ChildIdentity {
@@ -183,6 +236,15 @@ impl ChildIdentity {
         }
     }
 
+    /// Inherit the root chat's preview bridge while naming this child as the
+    /// caller. A worker never receives the saved-login credential path.
+    #[must_use]
+    pub fn with_preview_bridge(mut self, mut bridge: PreviewBridge) -> Self {
+        bridge.allow_saved_logins = false;
+        self.preview_bridge = Some(bridge);
+        self
+    }
+
     /// The durable session-metadata entries this identity stamps on a child session.
     ///
     /// Returns `None` when no [`Self::delegated_from`] parent is recorded: a top-level
@@ -202,6 +264,9 @@ impl ChildIdentity {
                 SUBAGENT_ID_METADATA_KEY.to_owned(),
                 serde_json::Value::String(subagent_id.clone()),
             );
+        }
+        if let Some(bridge) = &self.preview_bridge {
+            metadata.extend(bridge.metadata());
         }
         Some(metadata)
     }
@@ -2553,6 +2618,7 @@ where
             &cancel,
             admission,
             base_prompts,
+            false,
         )?,
     };
 
@@ -2759,6 +2825,18 @@ where
     }
 }
 
+fn preview_bridge_for_child(
+    agent: &AIAgent,
+    parent_session_id: &SessionId,
+    child_session_id: &SessionId,
+    leaves_profile: bool,
+) -> Option<PreviewBridge> {
+    if leaves_profile {
+        return None;
+    }
+    Some(agent.preview_bridge_for_delegated_child(parent_session_id, child_session_id))
+}
+
 /// Admit a delegated child under the parent's delivery gate: create the child
 /// session, register the lineage, and emit the running notice.
 ///
@@ -2788,6 +2866,7 @@ fn admit_child_session(
     cancel: &watch::Receiver<bool>,
     mut admission: Option<&mut Admission<'_>>,
     base_prompts: Option<&FanoutBasePromptCache>,
+    leaves_profile: bool,
 ) -> HermesResult<(DelegateCancelToken, SessionId, SubagentRunGuard, String)> {
     let _delivery = gate.lock();
     if ancestor_session_stopped(agent.store_handle(), parent_session_id)? {
@@ -2812,17 +2891,22 @@ fn admit_child_session(
     // session id is the stable subagent id a viewer uses to find the stored
     // transcript once the live registry has forgotten the child.
     let child_session_id = SessionId::generate();
-    let identity = ChildIdentity::for_delegated_child(
+    let bridge =
+        preview_bridge_for_child(agent, parent_session_id, &child_session_id, leaves_profile);
+    let mut identity = ChildIdentity::for_delegated_child(
         depth,
         Some(sanitized_role.clone()),
         Some(child_session_id.as_str().to_owned()),
         None,
         None,
         None,
-        false,
+        leaves_profile,
         Some(parent_session_id.as_str().to_owned()),
         None,
     );
+    if let Some(bridge) = bridge {
+        identity = identity.with_preview_bridge(bridge);
+    }
     let child = agent.create_child_session_with_identity(
         child_session_id,
         &title,
@@ -4808,6 +4892,7 @@ mod tests {
             &cancel_receiver,
             None,
             None,
+            false,
         )
         .err()
         .expect("cancelled child start must be refused");
@@ -7414,6 +7499,7 @@ mod tests {
             &first_cancel,
             None,
             Some(&cache),
+            false,
         )
         .unwrap();
         first_guard.disarm();
@@ -7443,6 +7529,7 @@ mod tests {
             &cancelled,
             None,
             Some(&cache),
+            false,
         );
         assert!(matches!(refused, Err(HermesError::Cancelled(_))));
         assert_eq!(
@@ -7463,6 +7550,7 @@ mod tests {
             &later_cancel,
             None,
             Some(&cache),
+            false,
         )
         .unwrap();
         later_guard.disarm();
@@ -7762,5 +7850,74 @@ mod tests {
         assert_eq!(identity.write_origin.as_deref(), Some("background_review"));
         assert_eq!(identity.write_context.as_deref(), Some("background_review"));
         assert_eq!(identity.turn_origin.as_deref(), Some("background_review"));
+    }
+
+    #[test]
+    fn preview_bridge_keeps_root_pane_profile_and_requesting_worker() {
+        let identity = ChildIdentity::for_delegated_child(
+            2,
+            Some("browser-worker".to_owned()),
+            Some("child-b".to_owned()),
+            None,
+            None,
+            None,
+            false,
+            Some("parent-a".to_owned()),
+            None,
+        )
+        .with_preview_bridge(PreviewBridge {
+            session_id: "root-chat".to_owned(),
+            worker_id: "child-b".to_owned(),
+            profile_home: "/profiles/work".to_owned(),
+            allow_saved_logins: true,
+        });
+        let metadata = identity.session_metadata().unwrap();
+        assert_eq!(metadata["_preview_session_id"], "root-chat");
+        assert_eq!(metadata["_preview_worker_id"], "child-b");
+        assert_eq!(metadata["_preview_profile"], "/profiles/work");
+        assert_eq!(metadata["_preview_allow_saved_logins"], false);
+        let inherited = PreviewBridge::from_metadata(&metadata, "grandchild-c").unwrap();
+        assert_eq!(inherited.session_id, "root-chat");
+        assert_eq!(inherited.worker_id, "grandchild-c");
+        assert_eq!(inherited.profile_home, "/profiles/work");
+        assert!(!inherited.allow_saved_logins);
+    }
+
+    #[test]
+    fn preview_bridge_inherits_only_within_the_parent_profile() {
+        let harness = parallel_harness();
+        let root = harness.agent.new_session("preview root", "cli").unwrap();
+        let first_child = SessionId("first-preview-child".to_owned());
+        let identity = ChildIdentity::default().with_preview_bridge(PreviewBridge {
+            session_id: root.id.as_str().to_owned(),
+            worker_id: first_child.as_str().to_owned(),
+            profile_home: "/profiles/parent".to_owned(),
+            allow_saved_logins: true,
+        });
+        harness
+            .agent
+            .create_child_session_with_identity(
+                first_child.clone(),
+                "preview child",
+                "cli",
+                &root.id,
+                None,
+                &identity,
+            )
+            .unwrap();
+
+        let grandchild = SessionId("preview-grandchild".to_owned());
+        let inherited = preview_bridge_for_child(&harness.agent, &first_child, &grandchild, false)
+            .expect("same-profile child inherits the root bridge");
+        assert_eq!(inherited.session_id, root.id.as_str());
+        assert_eq!(inherited.worker_id, grandchild.as_str());
+        assert_eq!(inherited.profile_home, "/profiles/parent");
+        assert!(!inherited.allow_saved_logins);
+
+        let excluded = SessionId("cross-profile-child".to_owned());
+        assert_eq!(
+            preview_bridge_for_child(&harness.agent, &first_child, &excluded, true),
+            None
+        );
     }
 }

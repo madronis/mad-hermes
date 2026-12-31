@@ -43,6 +43,17 @@ const SECRET_SEARXNG_API_KEY: &str = "SEARXNG_API_KEY";
 const SECRET_BRAVE_API_KEY: &str = "BRAVE_API_KEY";
 const SECRET_TAVILY_API_KEY: &str = "TAVILY_API_KEY";
 const SECRET_EXA_API_KEY: &str = "EXA_API_KEY";
+const SECRET_XAI_API_KEY: &str = "XAI_API_KEY";
+const SECRET_XAI_BASE_URL: &str = "XAI_BASE_URL";
+const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
+const XAI_RESPONSES_SEGMENT: &str = "responses";
+/// Default xAI Grok web-search model when no saved override is configured.
+const DEFAULT_XAI_SEARCH_MODEL: &str = "grok-4.7";
+const XAI_SEARCH_MODEL_ENV_KEYS: [&str; 3] = [
+    "XAI_WEB_SEARCH_MODEL",
+    "XAI_SEARCH_MODEL",
+    "HERMES_XAI_WEB_SEARCH_MODEL",
+];
 const BRAVE_SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_SEARCH_URL: &str = "https://api.tavily.com/search";
 const EXA_SEARCH_URL: &str = "https://api.exa.ai/search";
@@ -1264,6 +1275,8 @@ enum SearchProvider {
     Tavily,
     /// Exa search API keyed by `EXA_API_KEY`.
     Exa,
+    /// xAI Responses API web search keyed by `XAI_API_KEY`.
+    Xai,
 }
 
 impl SearchProvider {
@@ -1274,6 +1287,7 @@ impl SearchProvider {
             Self::Brave => "brave",
             Self::Tavily => "tavily",
             Self::Exa => "exa",
+            Self::Xai => "xai",
         }
     }
 
@@ -1283,7 +1297,7 @@ impl SearchProvider {
                 .get("results")
                 .and_then(Value::as_array)
                 .or_else(|| payload.as_array()),
-            Self::SearxNg | Self::Tavily | Self::Exa => {
+            Self::SearxNg | Self::Tavily | Self::Exa | Self::Xai => {
                 payload.get("results").and_then(Value::as_array)
             }
             Self::Brave => payload
@@ -1301,7 +1315,7 @@ impl SearchProvider {
 
     fn url_keys(self) -> &'static [&'static str] {
         match self {
-            Self::Custom => &["url", "link"],
+            Self::Custom | Self::Xai => &["url", "link"],
             _ => &["url"],
         }
     }
@@ -1312,10 +1326,14 @@ impl SearchProvider {
             Self::SearxNg | Self::Tavily => &["content", "snippet", "description"],
             Self::Brave => &["description", "snippet", "content"],
             Self::Exa => &["text", "snippet", "content"],
+            Self::Xai => &["description", "content", "snippet", "text"],
         }
     }
 
     fn parse_results(self, payload: &Value, limit: usize) -> HermesResult<Vec<SearchHit>> {
+        if self == Self::Xai {
+            return parse_xai_results(payload, limit);
+        }
         let entries = self.result_entries(payload)?;
         Ok(entries
             .iter()
@@ -1341,10 +1359,21 @@ struct SearchPlan {
     body: Option<Value>,
 }
 
+#[cfg(test)]
 fn plan_secret_search(
     secrets: &SecretScope,
     query: &str,
     limit: usize,
+) -> HermesResult<Option<SearchPlan>> {
+    plan_secret_search_with_options(secrets, query, limit, false, None)
+}
+
+fn plan_secret_search_with_options(
+    secrets: &SecretScope,
+    query: &str,
+    limit: usize,
+    allow_private: bool,
+    saved_xai_model: Option<&str>,
 ) -> HermesResult<Option<SearchPlan>> {
     if let Some(endpoint) = non_empty_secret(secrets, SECRET_CUSTOM_ENDPOINT) {
         let (raw, has_placeholder) = expand_search_endpoint(&endpoint, query)?;
@@ -1394,7 +1423,80 @@ fn plan_secret_search(
             })),
         }));
     }
+    if non_empty_secret(secrets, SECRET_XAI_API_KEY).is_some() {
+        return Ok(Some(build_xai_search_plan(
+            secrets,
+            query,
+            limit,
+            allow_private,
+            saved_xai_model,
+        )?));
+    }
     Ok(None)
+}
+
+fn build_xai_search_plan(
+    secrets: &SecretScope,
+    query: &str,
+    limit: usize,
+    allow_private: bool,
+    saved_xai_model: Option<&str>,
+) -> HermesResult<SearchPlan> {
+    let base_url = non_empty_secret(secrets, SECRET_XAI_BASE_URL)
+        .map(|value| value.as_str().trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| XAI_API_BASE_URL.to_owned());
+    let endpoint = format!("{}/{XAI_RESPONSES_SEGMENT}", base_url.trim_end_matches('/'));
+    let validated = SsrfPolicy::validate_url(&endpoint, allow_private).map_err(|error| {
+        HermesError::Validation(format!("invalid xAI search base URL: {error}"))
+    })?;
+    let env_model = XAI_SEARCH_MODEL_ENV_KEYS
+        .iter()
+        .find_map(|key| non_empty_secret(secrets, key).map(|value| value.as_str().to_owned()));
+    let model = saved_xai_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+        .or(env_model)
+        .unwrap_or_else(|| DEFAULT_XAI_SEARCH_MODEL.to_owned());
+    let prompt = format!(
+        "Use the web_search tool to find current information for the query below, then respond \
+         with ONLY a single JSON object with a results array of objects containing title, url, \
+         and description fields. Return at most {limit} results with absolute https:// URLs. \
+         If no usable results exist, return {{\"results\": []}}.\n\nQuery: {query}"
+    );
+    Ok(SearchPlan {
+        provider: SearchProvider::Xai,
+        url: validated.to_string(),
+        body: Some(json!({
+            "model": model,
+            "input": [{"role": "user", "content": prompt}],
+            "tools": [{"type": "web_search"}],
+            "include": ["no_inline_citations"],
+        })),
+    })
+}
+
+/// Saved explicit xAI web-search model override from the profile environment
+/// or `web.xai.model` in config.yaml.
+fn xai_search_model_override(
+    home: &hermes_core::HermesHome,
+    secrets: &SecretScope,
+) -> Option<String> {
+    for key in XAI_SEARCH_MODEL_ENV_KEYS {
+        if let Some(value) = non_empty_secret(secrets, key) {
+            return Some(value.as_str().to_owned());
+        }
+    }
+    let config = hermes_core::HermesConfig::load(&home.config_file()).ok()?;
+    let model = config
+        .upstream
+        .get("web")?
+        .get("xai")?
+        .get("model")?
+        .as_str()?
+        .trim();
+    (!model.is_empty()).then(|| model.to_owned())
 }
 
 fn non_empty_secret(secrets: &SecretScope, key: &str) -> Option<zeroize::Zeroizing<String>> {
@@ -1481,6 +1583,7 @@ fn reject_cleartext_api_key(
         SearchProvider::Custom => non_empty_secret(secrets, SECRET_CUSTOM_API_KEY).is_some(),
         SearchProvider::SearxNg => non_empty_secret(secrets, SECRET_SEARXNG_API_KEY).is_some(),
         SearchProvider::Brave | SearchProvider::Tavily | SearchProvider::Exa => false,
+        SearchProvider::Xai => non_empty_secret(secrets, SECRET_XAI_API_KEY).is_some(),
     } || url_query_has_credential(url);
     if has_api_key && url.scheme() == "http" && !is_loopback_target(url, pinned_addrs) {
         return Err(HermesError::Validation(format!(
@@ -1583,6 +1686,11 @@ fn apply_search_auth(
                 return request.header("x-api-key", key.as_str());
             }
         }
+        SearchProvider::Xai => {
+            if let Some(key) = read_secret(SECRET_XAI_API_KEY) {
+                return request.bearer_auth(key.as_str());
+            }
+        }
     }
     request
 }
@@ -1634,6 +1742,150 @@ fn search_hit_from_entry(
         url,
         snippet,
     })
+}
+
+/// Extract xAI Responses API results from output_text JSON, url_citation
+/// annotations, or the legacy citations list.
+fn parse_xai_results(payload: &Value, limit: usize) -> HermesResult<Vec<SearchHit>> {
+    let Some(object) = payload.as_object() else {
+        return Err(HermesError::Tool(
+            "xai search response did not contain a results array".to_owned(),
+        ));
+    };
+    if object.get("error").is_some_and(error_is_present) {
+        return Err(HermesError::Tool(
+            "xai search response carried an error envelope".to_owned(),
+        ));
+    }
+    let mut text_blocks = Vec::new();
+    let mut annotations = Vec::new();
+    if let Some(output) = object.get("output").and_then(Value::as_array) {
+        let messages = output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            .collect::<Vec<_>>();
+        let non_commentary = messages
+            .iter()
+            .copied()
+            .filter(|item| item.get("phase").and_then(Value::as_str) != Some("commentary"))
+            .collect::<Vec<_>>();
+        let selected = if non_commentary.is_empty() {
+            messages
+        } else {
+            non_commentary
+        };
+        for item in selected {
+            let Some(content) = item.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for chunk in content {
+                if chunk.get("type").and_then(Value::as_str) != Some("output_text") {
+                    continue;
+                }
+                if let Some(text) = chunk.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    text_blocks.push(text);
+                }
+                if let Some(entries) = chunk.get("annotations").and_then(Value::as_array) {
+                    annotations.extend(entries.iter().filter(|entry| entry.is_object()));
+                }
+            }
+        }
+    }
+    for block in &text_blocks {
+        let trimmed = block.trim();
+        let bounded = trimmed
+            .find('{')
+            .zip(trimmed.rfind('}'))
+            .and_then(|(start, end)| (start < end).then(|| &trimmed[start..=end]));
+        for candidate in std::iter::once(*block).chain(bounded) {
+            let Ok(parsed) = serde_json::from_str::<Value>(candidate) else {
+                continue;
+            };
+            let Some(results) = parsed.get("results").and_then(Value::as_array) else {
+                continue;
+            };
+            let hits = results
+                .iter()
+                .take(limit)
+                .filter_map(|entry| {
+                    search_hit_from_entry(
+                        entry,
+                        (SearchProvider::Xai).url_keys(),
+                        (SearchProvider::Xai).snippet_keys(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let annotation_hits = annotations
+        .into_iter()
+        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("url_citation"))
+        .filter_map(|entry| {
+            let url = entry.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() || !seen.insert(url.to_owned()) {
+                return None;
+            }
+            let snippet = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| title.trim().parse::<usize>().is_err())
+                .unwrap_or_default();
+            search_hit_from_entry(
+                &json!({"url": url, "description": snippet}),
+                (SearchProvider::Xai).url_keys(),
+                (SearchProvider::Xai).snippet_keys(),
+            )
+        })
+        .take(limit)
+        .collect::<Vec<_>>();
+    if !annotation_hits.is_empty() {
+        return Ok(annotation_hits);
+    }
+    if let Some(citations) = object.get("citations").and_then(Value::as_array) {
+        let hits = citations
+            .iter()
+            .take(limit)
+            .filter_map(Value::as_str)
+            .filter_map(|url| {
+                search_hit_from_entry(
+                    &json!({"url": url}),
+                    &["url"],
+                    (SearchProvider::Xai).snippet_keys(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    if let Some(results) = object.get("results").and_then(Value::as_array) {
+        return Ok(results
+            .iter()
+            .take(limit)
+            .filter_map(|entry| {
+                search_hit_from_entry(
+                    entry,
+                    (SearchProvider::Xai).url_keys(),
+                    (SearchProvider::Xai).snippet_keys(),
+                )
+            })
+            .collect());
+    }
+    if object.contains_key("output")
+        || object.contains_key("citations")
+        || object.contains_key("results")
+    {
+        return Ok(Vec::new());
+    }
+    Err(HermesError::Tool(
+        "xai search response did not contain a results array".to_owned(),
+    ))
 }
 
 fn scrub_inline_text(input: &str) -> String {
@@ -2052,7 +2304,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web through a configured endpoint or a secret-scoped backend (SearXNG, Brave, Tavily, Exa), or explain how to enable search when offline."
+        "Search the web through a configured endpoint or a secret-scoped backend (SearXNG, Brave, Tavily, Exa, xAI), or explain how to enable search when offline."
     }
 
     fn toolset(&self) -> &str {
@@ -2092,7 +2344,14 @@ impl Tool for WebSearchTool {
             .await?;
             return signal_empty_search(result);
         }
-        if let Some(plan) = plan_secret_search(ctx.secrets.as_ref(), query, limit)? {
+        let saved_xai_model = xai_search_model_override(&ctx.hermes_home, ctx.secrets.as_ref());
+        if let Some(plan) = plan_secret_search_with_options(
+            ctx.secrets.as_ref(),
+            query,
+            limit,
+            self.allow_private,
+            saved_xai_model.as_deref(),
+        )? {
             let result =
                 memoized_search(&ctx.hermes_home, plan.provider.tag(), query, limit, || {
                     self.run_search_plan(&plan, query, limit, ctx.secrets.as_ref())
@@ -3032,6 +3291,15 @@ mod tests {
             }),
             "/exa" => json!({
                 "results": [{"title": "Exa hit", "url": "https://exa.example/one", "text": "exa snippet"}]
+            }),
+            "/responses" => json!({
+                "output": [{
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "{\"results\": [{\"title\": \"XA hit\", \"url\": \"https://xai.example/one\", \"description\": \"xai snippet\"}]}"
+                    }]
+                }]
             }),
             _ => json!({"results": []}),
         };
@@ -4355,6 +4623,93 @@ mod tests {
             let sent: Value = serde_json::from_str(&record.body).unwrap();
             assert_eq!(sent["numResults"], 5);
             assert_eq!(sent["contents"]["text"]["maxCharacters"], 500);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_uses_xai_default_and_preserves_saved_model_override() {
+        let recorded = Arc::new(Mutex::new(RecordedSearchRequest::default()));
+        let app = Router::new()
+            .route("/responses", axum::routing::any(search_backend_stub))
+            .with_state(Arc::clone(&recorded));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set(SECRET_XAI_API_KEY, "aaaaaaaaaa")
+            .unwrap();
+        secrets
+            .set(SECRET_XAI_BASE_URL, format!("http://{addr}"))
+            .unwrap();
+        let ctx = test_context(dir.path(), secrets);
+        let tool = WebSearchTool::new_allow_private(None);
+
+        let default_result = tool
+            .execute(json!({"query": "default model"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(default_result.metadata["provider"], "xai");
+        assert_eq!(default_result.metadata["results"][0]["title"], "XA hit");
+        assert_eq!(
+            default_result.metadata["results"][0]["url"],
+            "https://xai.example/one"
+        );
+        assert_eq!(
+            default_result.metadata["results"][0]["snippet"],
+            "xai snippet"
+        );
+        assert!(!default_result.output.contains("aaaaaaaaaa"));
+        {
+            let record = recorded.lock().unwrap();
+            assert_eq!(record.uri, "/responses");
+            assert_eq!(
+                record.authorization.as_deref(),
+                Some("Bearer aaaaaaaaaa")
+            );
+            let sent: Value = serde_json::from_str(&record.body).unwrap();
+            assert_eq!(sent["model"], DEFAULT_XAI_SEARCH_MODEL);
+            assert_eq!(sent["tools"][0]["type"], "web_search");
+        }
+
+        std::fs::write(
+            ctx.hermes_home.config_file(),
+            "web:\n  xai:\n    model: grok-4.3\n",
+        )
+        .unwrap();
+        let saved_result = tool
+            .execute(json!({"query": "saved model"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(saved_result.metadata["provider"], "xai");
+        {
+            let record = recorded.lock().unwrap();
+            let sent: Value = serde_json::from_str(&record.body).unwrap();
+            assert_eq!(sent["model"], "grok-4.3");
+        }
+
+        let mut env_secrets = SecretScope::in_memory();
+        env_secrets
+            .set(SECRET_XAI_API_KEY, "aaaaaaaaaa")
+            .unwrap();
+        env_secrets
+            .set(SECRET_XAI_BASE_URL, format!("http://{addr}"))
+            .unwrap();
+        env_secrets.set("XAI_WEB_SEARCH_MODEL", "grok-4.5").unwrap();
+        let env_ctx = test_context(dir.path(), env_secrets);
+        let env_result = tool
+            .execute(json!({"query": "env model"}), &env_ctx)
+            .await
+            .unwrap();
+        assert_eq!(env_result.metadata["provider"], "xai");
+        {
+            let record = recorded.lock().unwrap();
+            let sent: Value = serde_json::from_str(&record.body).unwrap();
+            assert_eq!(sent["model"], "grok-4.5");
         }
     }
 

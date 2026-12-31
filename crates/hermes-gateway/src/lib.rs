@@ -31,28 +31,35 @@ pub mod guard;
 pub mod hooks_and_catalog_disclosure;
 pub mod http_compression;
 pub mod kanban_and_sent_index_guards;
+pub mod live_catch_up;
 pub mod live_probe_targets;
 pub mod lost_turn;
 pub mod media_upload;
 pub mod messaging_progress_usage;
+pub mod model_route;
 pub mod native_loops;
 pub mod outbound_webhook_v2_signer;
 pub mod peer_files;
+pub mod phone_voice;
 pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;
+pub mod plugin_rpc;
 pub mod prompt_attachments;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
 pub mod queue_hold;
+pub mod reaction_notes;
 pub mod read_tracking;
 pub mod relay_media_and_url_check;
+pub mod reply_delivery;
 pub(crate) mod responses_api;
 pub mod rooms;
 pub mod scoped_locks_sqlite_tui_telemetry_and_skin_parity;
 pub mod server;
 pub mod session_commands;
 pub mod session_cron_fork;
+pub mod session_event_ring;
 pub mod session_notifications;
 pub mod session_read_state;
 pub mod session_routes_and_sse;
@@ -66,6 +73,7 @@ pub mod split_mcp_cursor_and_progress;
 pub mod start_refusal;
 pub mod stream;
 pub mod submit_truncation;
+pub mod telegram_identity;
 pub mod telegram_media;
 pub mod telegram_poller;
 pub mod transports;
@@ -130,6 +138,9 @@ pub use http_compression::{
     evaluate_revalidation_for_response, if_match_matches, if_none_match_matches, merge_vary,
     safe_cache_control, should_compress_response,
 };
+pub use live_catch_up::{
+    LIVE_CATCH_UP_READS, LiveCatchUpClient, LiveEvent, ReplayReadRequest, SessionReplayAnswer,
+};
 pub use lost_turn::{
     BootRecovery, DiscardTiming, LostAdmission, LostAdmissionState, LostTurnOutcome,
     LostTurnRecovery,
@@ -140,6 +151,10 @@ pub use media_upload::{
     classify_telegram_media, classify_telegram_media_with_filename, encode_telegram_multipart,
     encode_telegram_multipart_with_boundary, outbound_media_guard_for,
     prepare_telegram_outbound_upload, truncate_telegram_caption,
+};
+pub use model_route::{
+    IdleLookupInput, ModelPick, ModelSwitchContext, configured_context_length, idle_lookup,
+    same_base_url_origin, session_context_max,
 };
 pub use native_loops::{
     DEFAULT_IRC_TLS_PORT, GatewayNativeTurnHandler, IrcLoopConfig, MAX_CONCURRENT_NATIVE_TURNS,
@@ -152,6 +167,9 @@ pub use peer_files::{
     PEER_PREFIX, PeerPrincipal, SCOPE_CONTROL, SCOPE_FILES, SCOPE_MESSAGE, issue_peer_pass,
     safe_relative_path, verify_peer_pass,
 };
+pub use phone_voice::{
+    APP_UNTRANSCRIBED_NOTE, AppVoiceClipEnvironment, is_app_voice_note, user_prompt_deferred,
+};
 pub use plugin_platform_delivery::*;
 pub use plugin_platform_reconcile::{
     ActivationLiveStatus, BuildPrintInput, DashboardPluginServiceBinding, DashboardServiceRequest,
@@ -163,6 +181,10 @@ pub use plugin_platform_reconcile::{
     reconcile_plugin_platforms, record_platform_retired, record_start_failure,
     record_start_success, sanitize_blocked_reason,
 };
+pub use plugin_rpc::{
+    ABANDONED_CODE, PluginReplyDisposition, PluginRequestError, ask_session_client,
+    target_session_for_plugin_rpc,
+};
 pub use prompt_attachments::*;
 pub use protocol::*;
 pub use queue_hold::{
@@ -170,7 +192,12 @@ pub use queue_hold::{
     MAX_RESERVATION_TICKETS, PendingStoreHold, QueueHoldCapacityError, QueuedAdmission,
     Reservation, SessionQueueHold, StopHoldOutcome, WriteTicket, next_queued, queue_order,
 };
+pub use reaction_notes::{ReactionNote, pending_reaction_note, reaction_notes_text};
 pub use read_tracking::{physical_segment_targets, reset_read_tracking};
+pub use reply_delivery::{
+    BackgroundAnswer, TaskResult, background_answer, is_silent_task_result, local_silence_verdict,
+    producer_card,
+};
 pub use server::*;
 pub use session_commands::{
     CommandKind, CommandRefusal, DEFAULT_LOCAL_ROUTE_CAPACITY, LocalSessionRegistry,
@@ -214,6 +241,9 @@ pub use split_mcp_cursor_and_progress::*;
 pub use stream::*;
 pub use submit_truncation::{
     SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
+};
+pub use telegram_identity::{
+    MovedMessageId, PendingAnswerState, known_chat_ids, message_chat, migrated_chats,
 };
 #[cfg(feature = "media-stt")]
 pub use telegram_media::HermesMediaVoiceTranscriber;

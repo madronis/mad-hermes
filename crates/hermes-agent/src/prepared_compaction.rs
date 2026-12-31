@@ -409,12 +409,26 @@ struct PreparedSummary {
 }
 
 impl PreparedSummary {
-    fn splice(&self, messages: &[Message], session_id: &SessionId) -> Option<CompressionOutcome> {
+    fn splice(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+        canonical: Option<&[Message]>,
+    ) -> Option<CompressionOutcome> {
         let planned = PreparedWindow::plan(messages, session_id)?;
         if !self
             .window
             .matches(messages, session_id, planned.compress_start)
             || !self.outcome.compressed
+        {
+            return None;
+        }
+        let baseline = canonical
+            .filter(|rows| rows.len() == messages.len())
+            .unwrap_or(messages);
+        let replaced = baseline.get(self.window.compress_start..self.window.compress_end)?;
+        if crate::compressor::transcript_tokens(&self.outcome.messages)
+            >= crate::compressor::transcript_tokens(replaced)
         {
             return None;
         }
@@ -734,6 +748,28 @@ impl PreparedCompaction {
     /// A running pass is superseded because foreground compaction is proceeding.
     #[must_use]
     pub fn take(&self, messages: &[Message], session_id: &SessionId) -> Option<CompressionOutcome> {
+        self.take_inner(messages, session_id, None)
+    }
+
+    /// Consume a ready result only when it is smaller than the canonical,
+    /// unpruned window it replaces. A missing or non-aligned canonical copy
+    /// falls back to the current messages for identity matching and sizing.
+    #[must_use]
+    pub fn take_with_canonical(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+        canonical: &[Message],
+    ) -> Option<CompressionOutcome> {
+        self.take_inner(messages, session_id, Some(canonical))
+    }
+
+    fn take_inner(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+        canonical: Option<&[Message]>,
+    ) -> Option<CompressionOutcome> {
         let (entry, pending) = {
             let mut state = lock(&self.state);
             (state.entry.take(), state.pending.take())
@@ -741,7 +777,7 @@ impl PreparedCompaction {
         if let Some(pending) = pending {
             pending.cancel();
         }
-        entry.and_then(|entry| entry.splice(messages, session_id))
+        entry.and_then(|entry| entry.splice(messages, session_id, canonical))
     }
 
     /// Drop ready work and cancel the current pass at a session boundary.
@@ -1633,6 +1669,46 @@ mod tests {
         assert_eq!(adopted.messages.last(), current.last());
         assert!(adopted.messages.len() < current.len());
         assert!(prepared.take(&current, &session_id).is_none());
+    }
+
+    #[test]
+    fn canonical_unpruned_rows_size_the_prepared_shrink_guard() {
+        let session_id = session("canonical-baseline");
+        let canonical = messages(12);
+        let mut pruned = canonical.clone();
+        for message in &mut pruned[1..] {
+            message.content = "stub".to_owned();
+        }
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&canonical, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, compressed_outcome(&canonical));
+        assert!(
+            prepared
+                .take_with_canonical(&pruned, &session_id, &canonical)
+                .is_some_and(|outcome| outcome.compressed)
+        );
+
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&canonical, &session_id)
+            .expect("pending");
+        prepared.finish_pass(
+            &pending,
+            CompressionOutcome {
+                messages: canonical.clone(),
+                before_messages: canonical.len(),
+                after_messages: canonical.len(),
+                compressed: true,
+                note: "no reduction".to_owned(),
+            },
+        );
+        assert!(
+            prepared
+                .take_with_canonical(&pruned, &session_id, &canonical)
+                .is_none()
+        );
     }
 
     #[test]

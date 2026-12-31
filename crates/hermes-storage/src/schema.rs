@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -744,6 +744,13 @@ const MIGRATION_V29_COMPRESSION_COOLDOWN_UNTIL: &str =
 const MIGRATION_V29_COMPRESSION_COOLDOWN_ERROR: &str =
     "ALTER TABLE sessions ADD COLUMN compression_failure_error TEXT NULL;";
 
+/// Session metadata JSON carrying the full route configuration a turn resolved.
+const MIGRATION_V30_SESSION_METADATA: &str = "ALTER TABLE sessions ADD COLUMN metadata TEXT NULL;";
+
+/// Forum topic identity used to isolate Telegram origin routing per thread.
+const MIGRATION_V31_SESSION_THREAD_ID: &str =
+    "ALTER TABLE sessions ADD COLUMN thread_id TEXT NULL;";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -1040,6 +1047,14 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
         migrate_v29(tx)?;
     }
 
+    if current < 30 {
+        migrate_v30(tx)?;
+    }
+
+    if current < 31 {
+        migrate_v31(tx)?;
+    }
+
     Ok(())
 }
 
@@ -1210,6 +1225,40 @@ fn migrate_v29(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![29],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the session metadata JSON column without backfilling existing rows.
+///
+/// The column carries the full route configuration a turn resolved (`_context_route`,
+/// `gateway_runtime`, the saved endpoint, and the context length) beside the
+/// session row, so an idle chat reads back the window its last turn actually
+/// used. Legacy rows keep a NULL column, which reads as no saved route. The
+/// migration stamps version 30 whether or not the sessions table is present.
+fn migrate_v30(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "metadata")? {
+        tx.execute_batch(MIGRATION_V30_SESSION_METADATA)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![30],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the nullable forum topic identity used by topic-aware origin routing.
+fn migrate_v31(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "thread_id")? {
+        tx.execute_batch(MIGRATION_V31_SESSION_THREAD_ID)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![31],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2553,13 +2602,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 10);
+        assert_eq!(version_count, 12);
         Ok(())
     }
 

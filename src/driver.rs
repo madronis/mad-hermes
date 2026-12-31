@@ -1,9 +1,11 @@
 //! In-process `AIAgent` adapter for the terminal UI driver.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
+use std::io::Write as _;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,12 +22,16 @@ use hermes_security::{Redactor, RiskLevel};
 use hermes_skills::{RequiredEnvEntry, SECRET_PROMPT_TIMEOUT_S, SecretPromptRun};
 use hermes_storage::StateStore;
 use hermes_tui::{
-    ApprovalsCommand, DriverFuture, StreamOutput, TuiDriver, TuiEventReceiver, WorkerId,
+    ApprovalsCommand, CANONICAL_REASONING_EFFORTS, DriverFuture, StreamOutput, TuiDriver,
+    TuiEventReceiver, WorkerId,
 };
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::app::status_event;
+use crate::app::{
+    GatewayCronSessionFrame, GatewayCronSessionViewer, scope_turn_reasoning_effort,
+    shared_gateway_cron_session_authority, status_event,
+};
 
 const EVENT_CAPACITY: usize = 256;
 
@@ -113,7 +119,17 @@ pub struct InteractiveApprovalHandler {
     secret_answers: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     /// How long a skill-secret question waits for the person.
     secret_response_timeout: Duration,
+    /// Per-session YOLO overrides (`/yolo [on|off]`), bounded like the
+    /// gateway's runtime map.
+    session_yolo: Mutex<BTreeMap<String, bool>>,
 }
+
+/// Maximum sessions carrying a live YOLO override at once.
+const MAX_SESSION_YOLO_OVERRIDES: usize = 4_096;
+
+/// Refusal for a session-YOLO disable while the active profile launches with
+/// process-wide YOLO approvals.
+const YOLO_DISABLE_REFUSED_WHILE_BYPASSED: &str = "Cannot disable session YOLO while the active profile runs process-wide YOLO approvals; restart with a non-YOLO profile to enforce approvals.";
 
 impl InteractiveApprovalHandler {
     /// Create a broker that redacts approval previews with `secrets`.
@@ -137,7 +153,44 @@ impl InteractiveApprovalHandler {
             pending_secret: Arc::new(Mutex::new(None)),
             secret_answers: Arc::new(Mutex::new(HashMap::new())),
             secret_response_timeout: Duration::from_secs(SECRET_PROMPT_TIMEOUT_S),
+            session_yolo: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Toggle or explicitly set one session's YOLO override.
+    ///
+    /// `None` flips the session's current mode; `Some(_)` sets it. Returns
+    /// `None` only when a new session would exceed the override bound, mirroring
+    /// the gateway's runtime semantics.
+    pub(crate) fn set_session_yolo(
+        &self,
+        session_id: &SessionId,
+        requested: Option<bool>,
+    ) -> Option<bool> {
+        let mut states = self
+            .session_yolo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = states.get(session_id.as_str()).copied().unwrap_or(false);
+        let next = requested.unwrap_or(!current);
+        if !states.contains_key(session_id.as_str()) && states.len() >= MAX_SESSION_YOLO_OVERRIDES {
+            return None;
+        }
+        states.insert(session_id.as_str().to_owned(), next);
+        Some(next)
+    }
+
+    /// Whether one session's next gated call skips the prompt entirely.
+    ///
+    /// A live session-YOLO override is the authority: the broker decides, so
+    /// `/yolo` enforces what it reports without a slash-worker copy.
+    fn session_yolo_approves(&self, session_id: &SessionId) -> bool {
+        self.session_yolo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id.as_str())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Subscribe to [`AgentEvent::ApprovalRequested`] observer broadcasts.
@@ -268,7 +321,15 @@ impl InteractiveApprovalHandler {
 
     /// Park until the terminal answers `request`; concurrent callers serialize
     /// on `prompt_gate` and dropped or timed-out prompts deny.
+    ///
+    /// A session whose live YOLO override is on skips the prompt entirely: the
+    /// broker decides, so `/yolo` enforces what it reports. Hard safety
+    /// refusals never reach this handler; the approval engine settles them
+    /// before raising a prompt.
     async fn prompt(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
+        if self.session_yolo_approves(&request.session_id) {
+            return Ok(ApprovalChoice::ApproveOnce);
+        }
         let _serialized = self.prompt_gate.lock().await;
         let (sender, receiver) = oneshot::channel();
         let next_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
@@ -520,6 +581,299 @@ impl TurnWorkers {
     }
 }
 
+struct CronViewerSubscription {
+    session_id: SessionId,
+    task: JoinHandle<()>,
+}
+
+impl CronViewerSubscription {
+    fn attach(
+        session_id: &SessionId,
+        event_tx: &mpsc::Sender<AgentEvent>,
+        active_viewer: Arc<Mutex<u64>>,
+        viewer_token: u64,
+    ) -> Option<Self> {
+        if !session_id.as_str().starts_with("cron-job-") {
+            return None;
+        }
+        let authority = shared_gateway_cron_session_authority();
+        let GatewayCronSessionViewer {
+            replay,
+            mut frames,
+            generation,
+        } = authority.open_viewer(session_id.as_str())?;
+        let latest_status = if replay.is_empty() {
+            generation
+                .and_then(|generation| authority.latest_status(session_id.as_str(), generation))
+        } else {
+            None
+        };
+        let session_id = session_id.clone();
+        let task_session_id = session_id.clone();
+        let event_tx = event_tx.clone();
+        let task = tokio::spawn(async move {
+            let mut forwarder = CronViewerForwarder {
+                event_tx,
+                active_viewer,
+                viewer_token,
+                session_id: task_session_id,
+                generation: None,
+                next_segment: 1,
+                last_sequence: None,
+            };
+            if let Some((level, message)) = latest_status
+                && !forwarder.send(AgentEvent::Status { level, message }).await
+            {
+                return;
+            }
+            for frame in replay {
+                if !forwarder.forward(frame).await {
+                    return;
+                }
+            }
+            loop {
+                match frames.recv().await {
+                    Ok(frame) => {
+                        if !forwarder.forward(frame).await {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !forwarder
+                            .send(status_event(
+                                "warn",
+                                "Some scheduled session updates were dropped.",
+                            ))
+                            .await
+                        {
+                            return;
+                        }
+                        let (missed, still_executing) = authority
+                            .replay_after(forwarder.session_id.as_str(), forwarder.last_sequence);
+                        for frame in missed {
+                            if !forwarder.forward(frame).await {
+                                return;
+                            }
+                        }
+                        if !still_executing && forwarder.generation.is_some() {
+                            let session_id = forwarder.session_id.clone();
+                            if !forwarder
+                                .send(AgentEvent::TurnCompleted {
+                                    session_id,
+                                    final_response: String::new(),
+                                    usage: TokenUsage::default(),
+                                })
+                                .await
+                            {
+                                return;
+                            }
+                            forwarder.generation = None;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        Some(Self { session_id, task })
+    }
+}
+
+impl Drop for CronViewerSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+        shared_gateway_cron_session_authority().close_viewer(self.session_id.as_str());
+    }
+}
+
+struct CronViewerForwarder {
+    event_tx: mpsc::Sender<AgentEvent>,
+    active_viewer: Arc<Mutex<u64>>,
+    viewer_token: u64,
+    session_id: SessionId,
+    generation: Option<i64>,
+    next_segment: u64,
+    last_sequence: Option<u64>,
+}
+
+impl CronViewerForwarder {
+    async fn send(&self, event: AgentEvent) -> bool {
+        send_cron_viewer_event(
+            &self.event_tx,
+            &self.active_viewer,
+            self.viewer_token,
+            event,
+        )
+        .await
+    }
+
+    async fn forward(&mut self, frame: GatewayCronSessionFrame) -> bool {
+        let sequence = frame.sequence();
+        if self.last_sequence.is_some_and(|last| sequence <= last) {
+            return true;
+        }
+        let events = cron_frame_events(
+            frame,
+            &self.session_id,
+            &mut self.generation,
+            &mut self.next_segment,
+        );
+        for event in events {
+            if !self.send(event).await {
+                return false;
+            }
+        }
+        self.last_sequence = Some(sequence);
+        true
+    }
+}
+
+async fn send_cron_viewer_event(
+    event_tx: &mpsc::Sender<AgentEvent>,
+    active_viewer: &Arc<Mutex<u64>>,
+    viewer_token: u64,
+    event: AgentEvent,
+) -> bool {
+    if *active_viewer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        != viewer_token
+    {
+        return false;
+    }
+    let Ok(permit) = event_tx.reserve().await else {
+        return false;
+    };
+    let active = active_viewer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *active != viewer_token {
+        return false;
+    }
+    permit.send(event);
+    true
+}
+
+fn cron_frame_events(
+    frame: GatewayCronSessionFrame,
+    session_id: &SessionId,
+    current_generation: &mut Option<i64>,
+    next_segment: &mut u64,
+) -> Vec<AgentEvent> {
+    use hermes_cron::SessionEventKind;
+
+    let mut events = Vec::new();
+    let (generation, kind, payload) = match frame {
+        GatewayCronSessionFrame::Execution {
+            generation,
+            kind,
+            payload,
+            ..
+        } => (generation, kind, payload),
+        GatewayCronSessionFrame::Status {
+            generation,
+            level,
+            message,
+            ..
+        } => {
+            if current_generation.is_some_and(|current| current != generation) {
+                return events;
+            }
+            events.push(AgentEvent::Status { level, message });
+            return events;
+        }
+    };
+    if *current_generation != Some(generation) {
+        *current_generation = Some(generation);
+        events.push(AgentEvent::TurnStarted {
+            session_id: session_id.clone(),
+            turn: usize::try_from(generation).unwrap_or(1),
+        });
+    }
+    let event = match kind {
+        SessionEventKind::MessageDelta => payload
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || {
+                    let segment = *next_segment;
+                    *next_segment = next_segment.saturating_add(1);
+                    AgentEvent::ReplySegmentSealed {
+                        session_id: session_id.clone(),
+                        next_segment: segment,
+                    }
+                },
+                |text| AgentEvent::TextDelta {
+                    delta: text.to_owned(),
+                },
+            ),
+        SessionEventKind::MessageInterim => {
+            let text = payload
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            *current_generation = None;
+            AgentEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                final_response: text,
+                usage: TokenUsage::default(),
+            }
+        }
+        SessionEventKind::ToolGenerating => {
+            let name = payload
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("tool");
+            status_event("info", &format!("Preparing {name}."))
+        }
+        SessionEventKind::ToolStart => AgentEvent::ToolStarted {
+            call_id: cron_payload_string(&payload, "tool_id"),
+            name: cron_payload_string(&payload, "name"),
+            summary: payload
+                .pointer("/arguments/summary")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| payload["arguments"].to_string(), str::to_owned),
+        },
+        SessionEventKind::ToolComplete => {
+            let result = payload
+                .get("result")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let ok = payload["ok"]
+                .as_bool()
+                .unwrap_or(!result.starts_with("failed: "));
+            AgentEvent::ToolCompleted {
+                call_id: cron_payload_string(&payload, "tool_id"),
+                name: cron_payload_string(&payload, "name"),
+                ok,
+                duration_ms: 0,
+                preview: result,
+            }
+        }
+        SessionEventKind::ReasoningDelta => AgentEvent::ReasoningDelta {
+            delta: cron_payload_string(&payload, "text"),
+        },
+        SessionEventKind::TurnFailed => {
+            *current_generation = None;
+            AgentEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: cron_payload_string(&payload, "error"),
+            }
+        }
+    };
+    events.push(event);
+    events
+}
+
+fn cron_payload_string(payload: &serde_json::Value, key: &str) -> String {
+    payload
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Object-safe TUI driver backed by an in-process [`AIAgent`].
 ///
 /// The driver owns the active session, cooperative cancellation, and the bridge
@@ -544,7 +898,15 @@ pub struct AgentTuiDriver {
     /// `Esc` followed by `Quit` (or any repeated or concurrent `cancel`) stops
     /// the session exactly once per turn.
     stop_dispatched_for_turn: Arc<AtomicBool>,
+    /// The reasoning-effort pick each live session runs under (`/reasoning`),
+    /// bounded like the gateway's runtime map.
+    session_reasoning: Mutex<BTreeMap<String, String>>,
+    cron_viewer: Mutex<Option<CronViewerSubscription>>,
+    cron_viewer_token: Arc<Mutex<u64>>,
 }
+
+/// Maximum sessions carrying a live reasoning-effort pick at once.
+const MAX_SESSION_REASONING_OVERRIDES: usize = 4_096;
 
 impl AgentTuiDriver {
     /// Wrap an agent and immediately begin forwarding its live event stream.
@@ -557,8 +919,9 @@ impl AgentTuiDriver {
         store: Arc<StateStore>,
         approval: Arc<InteractiveApprovalHandler>,
         secrets: Arc<SecretScope>,
-        active_session: SessionId,
+        active_session: impl std::borrow::Borrow<SessionId>,
     ) -> Self {
+        let active_session = active_session.borrow().clone();
         // Interactive turns own the person's terminal input: bind the broker's
         // secret callback and classify the run as Interactive so a missing
         // skill variable asks here rather than returning the finite hint.
@@ -594,12 +957,12 @@ impl AgentTuiDriver {
         });
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let active_model = agent.current_model();
-        Self {
+        let driver = Self {
             agent,
             store,
             approval,
             secrets,
-            active_session: AsyncRwLock::new(active_session),
+            active_session: AsyncRwLock::new(active_session.clone()),
             active_model: AsyncRwLock::new(active_model),
             cancel_tx,
             event_rx: AsyncRwLock::new(Some(event_rx)),
@@ -611,7 +974,71 @@ impl AgentTuiDriver {
             turn_workers,
             turn_preparation_tx,
             stop_dispatched_for_turn: Arc::new(AtomicBool::new(false)),
+            session_reasoning: Mutex::new(BTreeMap::new()),
+            cron_viewer: Mutex::new(None),
+            cron_viewer_token: Arc::new(Mutex::new(0)),
+        };
+        driver.refresh_cron_viewer(&active_session);
+        driver
+    }
+
+    fn refresh_cron_viewer(&self, session_id: &SessionId) {
+        let viewer_token = *self
+            .cron_viewer_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = CronViewerSubscription::attach(
+            session_id,
+            &self.event_tx,
+            Arc::clone(&self.cron_viewer_token),
+            viewer_token,
+        );
+        *self
+            .cron_viewer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn invalidate_cron_viewer(&self) {
+        let mut viewer_token = self
+            .cron_viewer_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *viewer_token = viewer_token.wrapping_add(1);
+        drop(viewer_token);
+        drop(
+            self.cron_viewer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+    }
+
+    /// Record the reasoning-effort pick one live session runs under.
+    ///
+    /// Returns `false` only when a new session would exceed the override
+    /// bound, mirroring the gateway's runtime semantics.
+    fn set_session_reasoning(&self, session_id: &SessionId, effort: &str) -> bool {
+        let mut states = self
+            .session_reasoning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !states.contains_key(session_id.as_str())
+            && states.len() >= MAX_SESSION_REASONING_OVERRIDES
+        {
+            return false;
         }
+        states.insert(session_id.as_str().to_owned(), effort.to_owned());
+        true
+    }
+
+    /// The reasoning-effort pick one live session runs under, when recorded.
+    fn session_reasoning(&self, session_id: &SessionId) -> Option<String> {
+        self.session_reasoning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id.as_str())
+            .cloned()
     }
 
     async fn prepare_turn_worker(
@@ -722,14 +1149,20 @@ impl AgentTuiDriver {
             ..
         } = session;
         let title = self.scrub_inline(&title);
+        self.invalidate_cron_viewer();
         *self.active_model.write().await = model;
         *self.active_session.write().await = id.clone();
         self.cancel_tx.send_replace(false);
-        if let Err(error) = self.announce_session_switch(id, title, usage, notice).await {
-            *self.active_session.write().await = previous_session;
+        if let Err(error) = self
+            .announce_session_switch(id.clone(), title, usage, notice)
+            .await
+        {
+            *self.active_session.write().await = previous_session.clone();
             *self.active_model.write().await = previous_model;
+            self.refresh_cron_viewer(&previous_session);
             return Err(self.redact_error(error));
         }
+        self.refresh_cron_viewer(&id);
         Ok(())
     }
 
@@ -834,6 +1267,132 @@ fn prompt_with_attached_images(prompt: &str, images: &[String]) -> String {
     combined
 }
 
+fn persist_global_reasoning_effort(config_path: &Path, effort: &str) -> HermesResult<()> {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        hermes_core::ensure_private_dir(parent)?;
+    }
+    let process_lock = hermes_core::config::config_file_lock(config_path);
+    let _process_guard = process_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard = hermes_core::config::config_file_os_lock(config_path)?;
+    let raw = match std::fs::symlink_metadata(config_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(HermesError::Security(
+                "refusing symlink configuration for global reasoning effort".to_owned(),
+            ));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(HermesError::Security(
+                "global reasoning configuration is not a regular file".to_owned(),
+            ));
+        }
+        Ok(_) => std::fs::read_to_string(config_path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let wire = crate::app::canonical_reasoning_wire_effort(effort);
+    let updated = update_global_reasoning_yaml(&raw, wire);
+    write_reasoning_config_atomic(config_path, &updated)
+}
+
+fn update_global_reasoning_yaml(raw: &str, wire: Option<&str>) -> String {
+    let mut updated = String::with_capacity(raw.len().saturating_add(32));
+    let mut found = false;
+    let mut replaced = false;
+    for line in raw.split_inclusive('\n') {
+        let (body, ending) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        let (body, carriage) = body
+            .strip_suffix('\r')
+            .map_or((body, ""), |body| (body, "\r"));
+        if !is_top_level_reasoning_line(body) {
+            updated.push_str(line);
+            continue;
+        }
+        found = true;
+        if let Some(wire) = wire
+            && !replaced
+        {
+            replaced = true;
+            let comment = yaml_inline_comment(body)
+                .map_or("", |index| &body[body[..index].trim_end().len()..]);
+            updated.push_str("reasoning_effort: ");
+            updated.push_str(wire);
+            updated.push_str(comment);
+            updated.push_str(carriage);
+            updated.push_str(ending);
+        } else if let Some(comment) = yaml_inline_comment(body) {
+            updated.push_str(&body[comment..]);
+            updated.push_str(carriage);
+            updated.push_str(ending);
+        }
+    }
+    if !found && wire.is_some() && !raw.is_empty() && !raw.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !found && let Some(wire) = wire {
+        updated.push_str("reasoning_effort: ");
+        updated.push_str(wire);
+        updated.push('\n');
+    }
+    updated
+}
+
+fn is_top_level_reasoning_line(line: &str) -> bool {
+    line.strip_prefix("reasoning_effort")
+        .is_some_and(|suffix| suffix.trim_start().starts_with(':'))
+}
+
+fn yaml_inline_comment(line: &str) -> Option<usize> {
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && double_quoted {
+            escaped = true;
+            continue;
+        }
+        match character {
+            '\'' if !double_quoted => single_quoted = !single_quoted,
+            '"' if !single_quoted => double_quoted = !double_quoted,
+            '#' if !single_quoted && !double_quoted => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn write_reasoning_config_atomic(path: &Path, contents: &str) -> HermesResult<()> {
+    let temporary = path.with_extension(format!("yaml.tmp.{}", SessionId::generate()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 impl TuiDriver for AgentTuiDriver {
     fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
         Box::pin(async move {
@@ -852,12 +1411,17 @@ impl TuiDriver for AgentTuiDriver {
             let cancel_rx = self.cancel_tx.subscribe();
 
             self.prepare_turn_worker(&session_id, false).await?;
+            let effort = self.session_reasoning(&session_id);
             let agent = Arc::clone(&self.agent);
             tokio::spawn(async move {
                 let _running_guard = running_guard;
                 // `AIAgent::run_turn` emits a single redacted `TurnFailed` event
                 // on error, so the driver avoids duplicating it here.
-                let _ = agent.run_turn(&session_id, &prompt, cancel_rx).await;
+                let _ = scope_turn_reasoning_effort(
+                    effort,
+                    agent.run_turn(&session_id, &prompt, cancel_rx),
+                )
+                .await;
             });
             Ok(())
         })
@@ -969,13 +1533,39 @@ impl TuiDriver for AgentTuiDriver {
             // before `SessionSwitched` is queued on the TUI event stream.
             let _idle = self.acquire_idle("cancel the active turn before switching sessions")?;
             let id = SessionId(session_id);
-            let session = self
+            let stored = self
                 .store
                 .get_session(&id)
+                .map_err(|err| self.redact_error(err))?;
+            let session = if let Some(session) = stored {
+                session
+            } else {
+                // A scheduled job's watched session does not exist before its
+                // first fire. When the job does exist, open it on demand so a
+                // viewer can attach to `cron-job-<job_id>` ahead of the run.
+                let job = match id.as_str().strip_prefix("cron-job-") {
+                    Some(job_id) => self
+                        .store
+                        .get_cron_job(job_id)
+                        .map_err(|err| self.redact_error(err))?,
+                    None => None,
+                };
+                let Some(job) = job else {
+                    return Err(HermesError::NotFound(format!(
+                        "session {}",
+                        self.scrub_inline(id.as_str())
+                    )));
+                };
+                crate::app::ensure_session(
+                    &self.agent,
+                    &self.store,
+                    Some(id.as_str()),
+                    Some(&job.name),
+                    "cron",
+                    false,
+                )
                 .map_err(|err| self.redact_error(err))?
-                .ok_or_else(|| {
-                    HermesError::NotFound(format!("session {}", self.scrub_inline(id.as_str())))
-                })?;
+            };
             // A mid-chat session switch follows the folder the session chose.
             crate::app::claim_session_folder(&session);
             let notice = format!(
@@ -1110,6 +1700,7 @@ impl TuiDriver for AgentTuiDriver {
             let prompt = retry_guard.prompt().to_owned();
             let removed_rows = retry_guard.removed_rows();
             self.prepare_turn_worker(&session_id, true).await?;
+            let effort = self.session_reasoning(&session_id);
             let agent = Arc::clone(&self.agent);
             tokio::spawn(async move {
                 let _running_guard = running_guard;
@@ -1119,7 +1710,12 @@ impl TuiDriver for AgentTuiDriver {
                 // A failed or cancelled re-run is failure-atomic: the guard
                 // restores the exchange the retry took back exactly, and an
                 // aborted task restores it from `Drop` as well.
-                if let Err(error) = agent.run_turn(&session_id, &prompt, cancel_rx).await {
+                let outcome = scope_turn_reasoning_effort(
+                    effort,
+                    agent.run_turn(&session_id, &prompt, cancel_rx),
+                )
+                .await;
+                if let Err(error) = outcome {
                     tracing::warn!(
                         %error,
                         "retry re-run failed; the takeback guard restores the removed exchange"
@@ -1203,9 +1799,14 @@ impl TuiDriver for AgentTuiDriver {
             };
             let session_display = self.scrub_inline(session_id.as_str());
             let model_display = self.scrub_inline(&model);
+            // The live session's own effort pick, when `/reasoning` set one.
+            let effort = match self.session_reasoning(&session_id) {
+                Some(effort) => format!(" | effort: {}", self.scrub_inline(&effort)),
+                None => String::new(),
+            };
             Ok(Some(format!(
                 "Session {session_display} | model: {model_display} | state: {state} | \
-                 messages: {count} | checkpoints: {checkpoints} | mode: {mode}"
+                 messages: {count} | checkpoints: {checkpoints} | mode: {mode}{effort}"
             )))
         })
     }
@@ -1340,6 +1941,69 @@ impl TuiDriver for AgentTuiDriver {
                     Ok(Some(self.scrub_inline(&message)))
                 }
             }
+        })
+    }
+
+    fn session_reasoning_effort(&self, session_id: &SessionId) -> Option<String> {
+        self.session_reasoning(session_id)
+            .or_else(|| self.agent.config().reasoning_effort.clone())
+    }
+
+    fn set_reasoning_effort(
+        &self,
+        effort: String,
+        global: bool,
+    ) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let effort = effort.trim().to_ascii_lowercase();
+            // The interface validated the level; the live route re-validates so
+            // nothing uncanonical ever reaches the session record.
+            if !CANONICAL_REASONING_EFFORTS.contains(&effort.as_str()) {
+                return Err(HermesError::Validation(format!(
+                    "unknown reasoning effort '{effort}'"
+                )));
+            }
+            if global {
+                // Persist only the top-level scalar so comments and structured
+                // model configuration survive the global pick unchanged.
+                let config_path = self.agent.agent_config().home.config_file();
+                persist_global_reasoning_effort(&config_path, &effort)?;
+                return Ok(Some(format!(
+                    "Reasoning effort set to {effort} (global; applies on restart)."
+                )));
+            }
+            let session_id = self.active_session.read().await.clone();
+            if !self.set_session_reasoning(&session_id, &effort) {
+                return Err(HermesError::Conflict(
+                    "Too many session reasoning overrides".to_owned(),
+                ));
+            }
+            Ok(Some(format!("Reasoning effort set to {effort}.")))
+        })
+    }
+
+    fn set_session_yolo(&self, enabled: Option<bool>) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let session_id = self.active_session.read().await.clone();
+            // A process-wide YOLO launch owns every session's approval policy:
+            // the engine bypasses prompts before this broker is reached, so a
+            // per-session disable would claim enforcement that never happens.
+            if enabled != Some(true) && self.agent.config().approval.mode == ApprovalMode::Yolo {
+                return Err(HermesError::Validation(
+                    YOLO_DISABLE_REFUSED_WHILE_BYPASSED.to_owned(),
+                ));
+            }
+            let next = self
+                .approval
+                .set_session_yolo(&session_id, enabled)
+                .ok_or_else(|| {
+                    HermesError::Conflict("Too many session YOLO overrides".to_owned())
+                })?;
+            Ok(Some(if next {
+                "Session YOLO ON.".to_owned()
+            } else {
+                "Session YOLO OFF.".to_owned()
+            }))
         })
     }
 
@@ -2067,6 +2731,195 @@ mod tests {
             audience: hermes_core::ApprovalAudience::default(),
             optional: false,
         }
+    }
+
+    #[test]
+    fn scheduled_turn_failures_remain_failures() {
+        let session_id = SessionId("cron-job-failure".to_owned());
+        let mut generation = None;
+        let mut next_segment = 1;
+        let events = cron_frame_events(
+            GatewayCronSessionFrame::Execution {
+                sequence: 0,
+                generation: 7,
+                kind: hermes_cron::SessionEventKind::TurnFailed,
+                payload: json!({ "failed": true, "error": "provider unavailable" }),
+            },
+            &session_id,
+            &mut generation,
+            &mut next_segment,
+        );
+
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], AgentEvent::TurnStarted { .. }));
+        assert!(matches!(
+            &events[1],
+            AgentEvent::TurnFailed { error, .. } if error == "provider unavailable"
+        ));
+        assert_eq!(generation, None);
+    }
+
+    #[test]
+    fn quiet_failed_tool_calls_keep_their_failed_status() {
+        let session_id = SessionId("cron-job-tools".to_owned());
+        let mut generation = Some(7);
+        let mut next_segment = 1;
+        let events = cron_frame_events(
+            GatewayCronSessionFrame::Execution {
+                sequence: 0,
+                generation: 7,
+                kind: hermes_cron::SessionEventKind::ToolComplete,
+                payload: json!({
+                    "tool_id": "call-1",
+                    "name": "terminal",
+                    "ok": false,
+                }),
+            },
+            &session_id,
+            &mut generation,
+            &mut next_segment,
+        );
+
+        assert!(matches!(
+            &events[0],
+            AgentEvent::ToolCompleted { ok: false, preview, .. } if preview.is_empty()
+        ));
+    }
+
+    #[test]
+    fn interim_replies_deliver_full_text_after_missed_deltas() {
+        let session_id = SessionId("cron-job-replay".to_owned());
+        let mut generation = Some(7);
+        let mut next_segment = 1;
+        let events = cron_frame_events(
+            GatewayCronSessionFrame::Execution {
+                sequence: 0,
+                generation: 7,
+                kind: hermes_cron::SessionEventKind::MessageInterim,
+                payload: json!({ "text": "the full reply", "already_streamed": true }),
+            },
+            &session_id,
+            &mut generation,
+            &mut next_segment,
+        );
+
+        assert!(matches!(
+            &events[0],
+            AgentEvent::TurnCompleted { final_response, .. }
+                if final_response == "the full reply"
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_viewer_events_cannot_cross_a_session_switch() {
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let active_viewer = Arc::new(Mutex::new(7));
+        assert!(
+            send_cron_viewer_event(
+                &event_tx,
+                &active_viewer,
+                7,
+                AgentEvent::TextDelta {
+                    delta: "before".to_owned(),
+                },
+            )
+            .await
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(AgentEvent::TextDelta { .. })
+        ));
+
+        *active_viewer.lock().unwrap() = 8;
+        event_tx
+            .try_send(AgentEvent::SessionSwitched {
+                session_id: SessionId("next".to_owned()),
+                title: "Next".to_owned(),
+                usage: TokenUsage::default(),
+            })
+            .unwrap();
+        assert!(
+            !send_cron_viewer_event(
+                &event_tx,
+                &active_viewer,
+                7,
+                AgentEvent::TextDelta {
+                    delta: "late".to_owned(),
+                },
+            )
+            .await
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(AgentEvent::SessionSwitched { .. })
+        ));
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn backpressure_preserves_terminals_and_fences_stale_reservations() {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let active_viewer = Arc::new(Mutex::new(7));
+        event_tx
+            .try_send(AgentEvent::TextDelta {
+                delta: "full".to_owned(),
+            })
+            .unwrap();
+
+        let sending_tx = event_tx.clone();
+        let sending_viewer = Arc::clone(&active_viewer);
+        let terminal = tokio::spawn(async move {
+            send_cron_viewer_event(
+                &sending_tx,
+                &sending_viewer,
+                7,
+                AgentEvent::TurnCompleted {
+                    session_id: SessionId("cron-job-backpressure".to_owned()),
+                    final_response: "done".to_owned(),
+                    usage: TokenUsage::default(),
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!terminal.is_finished());
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AgentEvent::TextDelta { .. })
+        ));
+        assert!(terminal.await.unwrap());
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AgentEvent::TurnCompleted { final_response, .. }) if final_response == "done"
+        ));
+
+        event_tx
+            .try_send(AgentEvent::TextDelta {
+                delta: "full again".to_owned(),
+            })
+            .unwrap();
+        let sending_tx = event_tx.clone();
+        let sending_viewer = Arc::clone(&active_viewer);
+        let late = tokio::spawn(async move {
+            send_cron_viewer_event(
+                &sending_tx,
+                &sending_viewer,
+                7,
+                AgentEvent::TextDelta {
+                    delta: "late".to_owned(),
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!late.is_finished());
+        *active_viewer.lock().unwrap() = 8;
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AgentEvent::TextDelta { .. })
+        ));
+        assert!(!late.await.unwrap());
+        assert!(event_rx.try_recv().is_err());
     }
 
     #[test]
@@ -4543,5 +5396,304 @@ mod tests {
             .unwrap()
             .expect("switched session");
         assert_eq!(switched.cwd, expected_cwd);
+    }
+
+    /// A broker whose parked prompts deny quickly, for the non-YOLO arm.
+    fn quick_broker() -> Arc<InteractiveApprovalHandler> {
+        Arc::new(InteractiveApprovalHandler::with_response_timeout(
+            Arc::new(SecretScope::in_memory()),
+            Duration::from_millis(50),
+        ))
+    }
+
+    #[tokio::test]
+    async fn session_yolo_short_circuits_the_live_approval_broker() {
+        let approval = quick_broker();
+        let session_id = SessionId("yolo-live".to_owned());
+        let request = || ApprovalRequest {
+            session_id: session_id.clone(),
+            ..sample_request("terminal")
+        };
+
+        // Without an override the gated call parks and times out denied.
+        let parked = approval.request_approval(request()).await.unwrap();
+        assert_eq!(parked, ApprovalChoice::Deny);
+
+        // `/yolo on` flips the live session: the very next gated call is
+        // decided by the broker without ever reaching the person.
+        assert_eq!(
+            approval.set_session_yolo(&session_id, Some(true)),
+            Some(true)
+        );
+        let allowed = approval.request_approval(request()).await.unwrap();
+        assert_eq!(allowed, ApprovalChoice::ApproveOnce);
+
+        // The bare `/yolo` form toggles; `/yolo off` pins the mode.
+        assert_eq!(approval.set_session_yolo(&session_id, None), Some(false));
+        assert_eq!(approval.set_session_yolo(&session_id, None), Some(true));
+        assert_eq!(
+            approval.set_session_yolo(&session_id, Some(false)),
+            Some(false)
+        );
+        let parked = approval.request_approval(request()).await.unwrap();
+        assert_eq!(parked, ApprovalChoice::Deny);
+
+        // Another session keeps its own mode.
+        let other = SessionId("yolo-other".to_owned());
+        let other_request = ApprovalRequest {
+            session_id: other.clone(),
+            ..sample_request("terminal")
+        };
+        assert_eq!(
+            approval.request_approval(other_request).await.unwrap(),
+            ApprovalChoice::Deny
+        );
+        assert_eq!(approval.set_session_yolo(&other, Some(true)), Some(true));
+        assert!(approval.session_yolo_approves(&other));
+        assert!(!approval.session_yolo_approves(&session_id));
+    }
+
+    #[tokio::test]
+    async fn driver_set_session_yolo_enforces_the_live_broker_and_refuses_a_bypassed_disable() {
+        // A Yolo-profile launch owns every session's approval policy: a
+        // per-session disable is refused, an explicit enable passes.
+        let mut yolo_config = HermesConfig::default();
+        yolo_config.approval.mode = ApprovalMode::Yolo;
+        let bypassed = make_driver_with_config(false, SecretScope::in_memory(), None, yolo_config);
+        let refused = bypassed
+            .driver
+            .set_session_yolo(Some(false))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("process-wide YOLO"),
+            "{refused}"
+        );
+        let toggled = bypassed.driver.set_session_yolo(None).await.unwrap_err();
+        assert!(
+            toggled.to_string().contains("process-wide YOLO"),
+            "{toggled}"
+        );
+        assert_eq!(
+            bypassed.driver.set_session_yolo(Some(true)).await.unwrap(),
+            Some("Session YOLO ON.".to_owned())
+        );
+        assert!(
+            bypassed
+                .driver
+                .approval
+                .session_yolo_approves(&bypassed.session_id)
+        );
+
+        // A non-YOLO profile toggles the live broker both ways.
+        let fixture = make_driver(false, SecretScope::in_memory());
+        assert_eq!(
+            fixture.driver.set_session_yolo(Some(true)).await.unwrap(),
+            Some("Session YOLO ON.".to_owned())
+        );
+        let allowed = fixture
+            .driver
+            .approval
+            .request_approval(ApprovalRequest {
+                session_id: fixture.session_id.clone(),
+                ..sample_request("terminal")
+            })
+            .await
+            .unwrap();
+        assert_eq!(allowed, ApprovalChoice::ApproveOnce);
+        assert_eq!(
+            fixture.driver.set_session_yolo(Some(false)).await.unwrap(),
+            Some("Session YOLO OFF.".to_owned())
+        );
+        assert!(
+            !fixture
+                .driver
+                .approval
+                .session_yolo_approves(&fixture.session_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_set_reasoning_effort_records_the_live_session_pick() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+
+        let applied = fixture
+            .driver
+            .set_reasoning_effort("HIGH".to_owned(), false)
+            .await
+            .unwrap();
+        assert_eq!(applied, Some("Reasoning effort set to high.".to_owned()));
+        assert_eq!(
+            fixture.driver.session_reasoning(&fixture.session_id),
+            Some("high".to_owned())
+        );
+        let summary = fixture.driver.status_summary().await.unwrap().unwrap();
+        assert!(summary.contains("effort: high"), "{summary}");
+
+        // The live route re-validates: nothing uncanonical is recorded.
+        let refused = fixture
+            .driver
+            .set_reasoning_effort("hihg".to_owned(), false)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("unknown reasoning effort"));
+        assert_eq!(
+            fixture.driver.session_reasoning(&fixture.session_id),
+            Some("high".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn every_canonical_reasoning_effort_reaches_the_live_provider_request() {
+        let responses = std::iter::repeat_with(|| ChatResponse {
+            message: Message::assistant("done", None, Vec::new()),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".to_owned(),
+            model: "mock-model".to_owned(),
+        })
+        .take(CANONICAL_REASONING_EFFORTS.len())
+        .collect();
+        let recording = Arc::new(MockProvider::new(responses));
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(crate::app::SessionReasoningProvider::new(recording.clone()));
+
+        for effort in CANONICAL_REASONING_EFFORTS {
+            let request = hermes_providers::types::ChatRequest {
+                reasoning_effort: Some("medium".to_owned()),
+                ..hermes_providers::types::ChatRequest::default()
+            };
+            crate::app::scope_turn_reasoning_effort(
+                Some((*effort).to_owned()),
+                provider.complete(&request, None),
+            )
+            .await
+            .unwrap();
+            let expected = match *effort {
+                "none" | "false" | "disabled" => None,
+                "max" => Some("xhigh"),
+                canonical => Some(canonical),
+            };
+            let requests = recording.recorded_requests();
+            assert_eq!(
+                requests
+                    .last()
+                    .and_then(|request| request.reasoning_effort.as_deref()),
+                expected,
+                "canonical effort {effort}"
+            );
+        }
+        assert_eq!(
+            recording.recorded_requests().len(),
+            CANONICAL_REASONING_EFFORTS.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_global_reasoning_effort_persists_to_the_profile_config() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        fixture
+            .driver
+            .set_reasoning_effort("high".to_owned(), false)
+            .await
+            .unwrap();
+
+        let applied = fixture
+            .driver
+            .set_reasoning_effort("low".to_owned(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            applied,
+            Some("Reasoning effort set to low (global; applies on restart).".to_owned())
+        );
+
+        // The profile configuration carries the global pick; the live
+        // session's own record keeps its session-scoped value.
+        let home = fixture.driver.agent.agent_config().home.clone();
+        let persisted = HermesConfig::load_for_home(&home).unwrap();
+        assert_eq!(persisted.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            fixture.driver.session_reasoning(&fixture.session_id),
+            Some("high".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn global_reasoning_updates_preserve_yaml_comments_and_model_extensions() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        let home = fixture.driver.agent.agent_config().home.clone();
+        let config_path = home.config_file();
+        let original = concat!(
+            "# profile comment\n",
+            "model:\n",
+            "  default: mock-model\n",
+            "  future_extension:\n",
+            "    nested: keep-me\n",
+            "reasoning_effort: low # inline comment\n",
+            "display:\n",
+            "  theme: dark # theme comment\n"
+        );
+        std::fs::write(&config_path, original).unwrap();
+
+        fixture
+            .driver
+            .set_reasoning_effort("high".to_owned(), true)
+            .await
+            .unwrap();
+        let high = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            high,
+            original.replace(
+                "reasoning_effort: low # inline comment",
+                "reasoning_effort: high # inline comment"
+            )
+        );
+        assert!(high.contains("  future_extension:\n    nested: keep-me\n"));
+
+        fixture
+            .driver
+            .set_reasoning_effort("max".to_owned(), true)
+            .await
+            .unwrap();
+        let max = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            max,
+            high.replace(
+                "reasoning_effort: high # inline comment",
+                "reasoning_effort: xhigh # inline comment"
+            )
+        );
+        assert!(max.contains("# profile comment"));
+        assert!(max.contains("  theme: dark # theme comment"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&config_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        fixture
+            .driver
+            .set_reasoning_effort("disabled".to_owned(), true)
+            .await
+            .unwrap();
+        let disabled = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            disabled,
+            max.replace(
+                "reasoning_effort: xhigh # inline comment",
+                "# inline comment"
+            )
+        );
+        assert!(!disabled.lines().any(is_top_level_reasoning_line));
+        assert!(disabled.contains("  future_extension:\n    nested: keep-me\n"));
+        let persisted = HermesConfig::load_for_home(&home).unwrap();
+        assert_eq!(persisted.reasoning_effort, None);
     }
 }

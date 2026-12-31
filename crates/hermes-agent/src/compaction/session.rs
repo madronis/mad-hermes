@@ -1445,6 +1445,7 @@ mod tests {
         ];
         let engine = UnmeasurableCandidateEngine { fold_reply: true };
         let mut candidate = engine.candidate(&original);
+        let expected = candidate.clone();
         let reanchor =
             crate::compaction::mid_turn_replay::ensure_compressed_keeps_last_assistant_reply(
                 &original,
@@ -1453,7 +1454,7 @@ mod tests {
                 |rows| engine.try_count_tokens(rows),
             );
         assert_eq!(reanchor, Err("malformed candidate content".to_owned()));
-        assert_eq!(candidate, engine.candidate(&original));
+        assert_eq!(candidate, expected);
         assert_unmeasurable_candidate_is_refused(&original, engine);
     }
 

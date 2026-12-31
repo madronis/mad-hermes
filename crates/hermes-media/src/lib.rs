@@ -66,23 +66,27 @@ pub use generation::{
 };
 pub use http::{media_proxy_host_allowed, media_proxy_url_allowed, validate_media_endpoint};
 pub use stt::{
+    CLOUD_TRIM_KEEP_MS_DEFAULT, CLOUD_TRIM_NORMAL_LOUDNESS_DBFS, CLOUD_TRIM_THRESHOLD_DB_DEFAULT,
     CommandSttProvider, DEFAULT_LOCAL_MODEL, DEFAULT_WHISPER_MODEL, LocalSttEngine, LocalSttHost,
-    MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SpeechPresence, SttProvider, SttRequest, SttResponse,
-    SttSettings, SttWarmReport, TINYASR_MODEL, TinyAsrProvider, current_extra_name,
-    find_ffmpeg_binary, find_tinyasr_engine, language_code, normalize_local_model,
-    tinyasr_model_file, tinyasr_model_url, tinyasr_models_dir, tinyasr_pack_file, tinyasr_pack_of,
-    voice_stt_status_line, warm_stt_provider, whisper_cpp_model_error, whisper_cpp_supported,
-    whisper_model,
+    MAX_STT_LANGUAGES, MAX_TRANSCRIPT_BYTES, OPENAI_LANGUAGE_LIST_MODELS, OpenAiSttProvider,
+    SpeechPresence, SttProvider, SttRequest, SttResponse, SttSettings, SttWarmReport,
+    TINYASR_MODEL, TinyAsrProvider, cloud_trim_threshold_db, current_extra_name,
+    find_ffmpeg_binary, find_tinyasr_engine, language_code, language_codes, normalize_local_model,
+    openai_language_fields, recording_loudness, single_language, tinyasr_model_file,
+    tinyasr_model_url, tinyasr_models_dir, tinyasr_pack_file, tinyasr_pack_of,
+    tinyasr_second_opinion, trim_silence_for_cloud_stt, voice_stt_status_line, warm_stt_provider,
+    whisper_cpp_model_error, whisper_cpp_supported, whisper_model,
 };
 pub use tools::{
     ImageBackend, ImageGenerationTool, MediaToolContext, PlaybackHistory, SpeakTool,
     TranscribeTool, TtsBackend, VideoGenerationTool,
 };
 pub use tts::{
-    CommandTtsProvider, ElevenLabsError, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL,
-    GEMINI_DEFAULT_TTS_MODEL, GEMINI_DEFAULT_TTS_VOICE, GeminiTtsProvider, MAX_TTS_TEXT_CHARS,
-    OpenAiTtsProvider, TtsProvider, TtsRequest, TtsResponse, parse_elevenlabs_error,
-    relay_available,
+    CommandTtsProvider, EDGE_CLIP_LEAD_MS, EDGE_CLIP_SILENCE_PEAK, EDGE_CLIP_TAIL_MS,
+    ElevenLabsError, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL, GEMINI_DEFAULT_TTS_MODEL,
+    GEMINI_DEFAULT_TTS_VOICE, GeminiTtsProvider, MAX_TTS_TEXT_CHARS, OpenAiTtsProvider,
+    TtsProvider, TtsRequest, TtsResponse, join_paced_clips, pace_edge_audio,
+    parse_elevenlabs_error, relay_available, synthesize_paced_sentences, trim_clip_silence,
 };
 pub use video_controls::{
     FLUX_KEYFRAME_FPS, FLUX_KEYFRAME_MAX_SECONDS, FLUX_KEYFRAME_MIN_SECONDS, GenerationModality,
@@ -97,7 +101,7 @@ pub use video_controls::{
 pub use voice::{
     DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, TakeEnd,
     TakeVerdict, VoiceMode, VoiceModeController, VoiceRole, VoiceSessionState, VoiceTurn,
-    split_tts_sentences, take_verdict,
+    empty_transcript_notice, split_tts_sentences, take_verdict,
 };
 pub use wake_word::{
     BUILTIN_OPENWAKEWORD_MODELS, BUNDLED_MODEL_ALIASES, DEFAULT_WAKE_WORD_MODEL,

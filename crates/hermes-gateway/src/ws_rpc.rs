@@ -1534,6 +1534,19 @@ fn session_info(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
 
 fn session_context_breakdown(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
     let metadata = stored_session_snapshot(state, session_id)?;
+    // The route record the last finished turn persisted names the endpoint and
+    // context window this chat actually resolved, including a custom or local
+    // endpoint's saved window.
+    let stored_route = state
+        .store
+        .session_metadata_value(session_id)
+        .map_err(|error| internal_error(&error))?;
+    let context_max = crate::model_route::session_context_max(
+        state.agent.hermes_home(),
+        state.agent.hermes_config(),
+        &metadata,
+        stored_route.as_ref(),
+    );
     let page = message_page(
         state,
         session_id,
@@ -1584,6 +1597,7 @@ fn session_context_breakdown(state: &RuntimeState, session_id: &SessionId) -> Rp
         "tool_calls": tool_calls,
         "images": images,
         "categories": categories,
+        "context_max": context_max,
         "next_after_seq": page.next_after_seq,
     }))
 }
@@ -1594,7 +1608,13 @@ fn session_events_since(
     params: &Map<String, Value>,
 ) -> RpcResult {
     stored_session_snapshot(state, session_id)?;
-    let after_seq = match params.get("after_seq").or_else(|| params.get("since")) {
+    // `after_seq`, `since`, and `last_seen` name the same cursor: the replay
+    // request the open-socket catch-up builds uses `last_seen`.
+    let after_seq = match params
+        .get("after_seq")
+        .or_else(|| params.get("since"))
+        .or_else(|| params.get("last_seen"))
+    {
         None | Some(Value::Null) => None,
         Some(value) => {
             let after = value
@@ -1608,8 +1628,98 @@ fn session_events_since(
     };
     let offset = bounded_offset(params)?;
     let limit = bounded_limit(params, 100, MAX_EVENT_LIMIT)?;
+    let mut open_requests = state
+        .approval_broker
+        .as_ref()
+        .map_or_else(Vec::new, |broker| {
+            broker.pending_summary(|session| session == session_id.as_str())
+        });
+    open_requests.extend(
+        state
+            .server_requests
+            .open_requests_for_session(session_id.as_str()),
+    );
+    let requested_epoch = match params.get("replay_epoch") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| invalid("replay_epoch must be a string"))?,
+        ),
+    };
+    // Only an explicit `live-` epoch selects the live ring: an epoch-less
+    // `after_seq` read always walks the durable transcript, so a replaying
+    // client never adopts live-ring cursors by accident.
+    let live_requested = requested_epoch.is_some_and(|epoch| epoch.starts_with("live-"));
+    if live_requested {
+        let ring_page = state
+            .event_ring
+            .events_since(session_id.as_str(), after_seq);
+        let epoch_mismatch =
+            requested_epoch.is_some_and(|requested| requested != ring_page.replay_epoch);
+        let gap = ring_page.truncated || ring_page.latest_seq.is_none() || epoch_mismatch;
+        let mut events = Vec::new();
+        let mut bytes = 0_usize;
+        if !gap {
+            for recorded in &ring_page.events {
+                let event = json!({
+                    "type": recorded.event_type.clone(),
+                    "seq": recorded.seq,
+                    "replay_epoch": recorded.replay_epoch.clone(),
+                    "payload": recorded.payload.clone(),
+                });
+                let event_bytes = event.to_string().len();
+                if events.len() >= limit
+                    || (!events.is_empty() && bytes.saturating_add(event_bytes) > MAX_EVENT_BYTES)
+                {
+                    break;
+                }
+                bytes = bytes.saturating_add(event_bytes);
+                events.push(event);
+            }
+        }
+        let count = events.len();
+        let next_after_seq = events
+            .last()
+            .and_then(|event| event.get("seq").and_then(Value::as_i64))
+            .or(after_seq);
+        let has_more = !gap
+            && ring_page
+                .events
+                .get(count)
+                .is_some_and(|event| after_seq.is_none_or(|after| event.seq > after));
+        return Ok(json!({
+            "session_id": session_id,
+            "events": events,
+            "count": count,
+            "has_more": has_more,
+            "next_after_seq": next_after_seq,
+            "after_seq": after_seq,
+            "last_seen": after_seq,
+            "offset": offset,
+            "limit": limit,
+            "max_bytes": MAX_EVENT_BYTES,
+            "latest_seq": ring_page.latest_seq,
+            "replay_epoch": ring_page.replay_epoch,
+            "open_requests": open_requests,
+            "source": "event_ring",
+            "truncated": gap,
+            "gap": gap,
+            "live_catch_up": {
+                "max_reads": crate::live_catch_up::LIVE_CATCH_UP_READS,
+                "replay_gap_event": crate::live_catch_up::REPLAY_GAP_EVENT_TYPE,
+            },
+        }));
+    }
+    // Transcript cursors never select the live ring's sequence namespace.
+    let replay_epoch = format!("e-{session_id}");
     let page = message_page(state, session_id, after_seq, offset, limit, MAX_EVENT_BYTES)?;
     let count = page.messages.len();
+    // The owner's latest sequence and replay epoch let the client's catch-up
+    // state adopt the stream without guessing, and the still-open approvals
+    // and questions ride the answer so a reconnecting viewer is re-asked
+    // exactly once.
+    let latest_seq = (!page.has_more).then_some(page.next_after_seq);
     Ok(json!({
         "session_id": session_id,
         "events": page.messages,
@@ -1617,9 +1727,19 @@ fn session_events_since(
         "has_more": page.has_more,
         "next_after_seq": page.next_after_seq,
         "after_seq": after_seq,
+        "last_seen": after_seq,
         "offset": offset,
         "limit": limit,
         "max_bytes": MAX_EVENT_BYTES,
+        "latest_seq": latest_seq,
+        "replay_epoch": replay_epoch,
+        "open_requests": open_requests,
+        "source": "transcript",
+        "truncated": false,
+        "live_catch_up": {
+            "max_reads": crate::live_catch_up::LIVE_CATCH_UP_READS,
+            "replay_gap_event": crate::live_catch_up::REPLAY_GAP_EVENT_TYPE,
+        },
     }))
 }
 
@@ -2593,7 +2713,12 @@ fn dispatch_ws_rpc_read_sessions(
         // a stored-read selector (transcript/history/info/usage/context
         // breakdown), never a connection. No local owner mapping here: the
         // replay state is keyed by the id the caller holds.
-        "session.events.since" => session_events_since(state, &required_session(object)?, object),
+        "session.events.since" => {
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_events_since(state, &session_id, object)
+        }
         "session.events.stats" => {
             let requested = required_session(object)?;
             let (session_id, _) =
@@ -2912,6 +3037,52 @@ mod tests {
             bounded_limit(&params, MAX_CATALOG_ENTRIES, MAX_CATALOG_ENTRIES),
             Err((INVALID_PARAMS, _))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_oversized_live_event_is_admitted_and_advances_the_cursor() -> TestResult<()> {
+        const SESSION: &str = "oversized-live-event-session";
+        let state = cron_test_state()?;
+        state
+            .store
+            .create_session(&SessionMetadata {
+                id: SessionId(SESSION.to_owned()),
+                title: "oversized".to_owned(),
+                platform: "fixture".to_owned(),
+                provider: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
+            })
+            .map_err(|error| internal_error(&error))?;
+        let payload = "x".repeat(MAX_EVENT_BYTES + 1);
+        let (seq, epoch) =
+            state
+                .event_ring
+                .record(SESSION, "message.delta", json!({"text": payload}));
+        let mut params = Map::new();
+        params.insert("after_seq".to_owned(), json!(0));
+        params.insert("replay_epoch".to_owned(), json!(epoch));
+        let answer = session_events_since(&state, &SessionId(SESSION.to_owned()), &params)?;
+        // The oversized event still rides an empty page: the byte bound only
+        // stops events after the first, so the reader advances its cursor
+        // instead of stalling on an unsendable `has_more: true` page.
+        assert_eq!(answer.get("count").and_then(Value::as_u64), Some(1));
+        assert_eq!(answer.get("has_more").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            answer.get("next_after_seq").and_then(Value::as_i64),
+            Some(seq)
+        );
+        assert_eq!(
+            answer.get("truncated").and_then(Value::as_bool),
+            Some(false)
+        );
         Ok(())
     }
 

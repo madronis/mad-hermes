@@ -429,7 +429,17 @@ where
 }
 
 /// Current upstream configuration schema version.
-pub const CURRENT_CONFIG_VERSION: u32 = 67;
+///
+/// Version 67 replaced the installer-seeded local speech-to-text model.
+/// Version 68 records a home's core-era IRC use before IRC left core for the
+/// `irc` Hermes Labs plugin.
+pub const CURRENT_CONFIG_VERSION: u32 = 68;
+
+/// Version that replaced the installer-seeded local speech-to-text model.
+const STT_MODEL_CONFIG_VERSION: u32 = 67;
+
+/// Version that records core-era IRC use before IRC left core.
+const LEFT_CORE_IRC_CONFIG_VERSION: u32 = 68;
 
 /// Default local speech-to-text engine after the version 67 migration.
 pub const DEFAULT_LOCAL_STT_MODEL: &str = "tinyasr";
@@ -459,27 +469,67 @@ pub fn drop_seeded_whisper(config: &mut serde_json::Map<String, Value>) -> bool 
     true
 }
 
-/// Apply the version 67 migration and stamp its schema version.
+/// Apply the version 67 migration and stamp version 67.
 ///
-/// Returns whether the seeded local speech-to-text model was removed. A
-/// configuration already stamped at or past version 67 is left completely
-/// untouched: the migration never downgrades `_config_version` and never
-/// rewrites a model choice the step has already handled. A present stamp the
+/// Returns whether anything changed. A configuration already stamped at or
+/// past version 67 is left completely untouched, so the seeded Whisper reset
+/// never runs again on a config that already passed it. A present stamp the
 /// migration cannot read fails closed the same way.
 pub fn migrate_config_version_67(config: &mut serde_json::Map<String, Value>) -> bool {
     if config.contains_key("_config_version") {
         let Some(current) = stamped_config_version(config) else {
             return false;
         };
-        if current >= CURRENT_CONFIG_VERSION {
+        if current >= STT_MODEL_CONFIG_VERSION {
             return false;
         }
     }
     let changed = drop_seeded_whisper(config);
+    let stamp_changed = stamped_config_version(config) != Some(STT_MODEL_CONFIG_VERSION);
     config.insert(
         "_config_version".to_owned(),
-        Value::from(CURRENT_CONFIG_VERSION),
+        Value::from(STT_MODEL_CONFIG_VERSION),
     );
+    changed || stamp_changed
+}
+
+/// Apply the v67 -> v68 left-core IRC recording step and stamp version 68.
+///
+/// A configuration already stamped at or past version 68 is left untouched.
+/// A readable older stamp is moved forward after recording core-era IRC use;
+/// an unreadable stamp fails closed.
+pub fn migrate_config_version_68(
+    config: &mut serde_json::Map<String, Value>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if config.contains_key("_config_version") {
+        let Some(current) = stamped_config_version(config) else {
+            return false;
+        };
+        if current >= LEFT_CORE_IRC_CONFIG_VERSION {
+            return false;
+        }
+    }
+    let recorded = record_left_core_irc_used(config, env_value);
+    let stamp_changed = stamped_config_version(config) != Some(LEFT_CORE_IRC_CONFIG_VERSION);
+    config.insert(
+        "_config_version".to_owned(),
+        Value::from(LEFT_CORE_IRC_CONFIG_VERSION),
+    );
+    recorded || stamp_changed
+}
+
+/// Apply both pending config migrations in order.
+///
+/// Version 67 resets only the seeded local speech model; version 68 records
+/// core-era IRC use before stamping. Running this on an already-current
+/// configuration changes nothing.
+pub fn migrate_config_versions(
+    config: &mut serde_json::Map<String, Value>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let mut changed = migrate_config_version_67(config);
+    changed |= migrate_config_version_68(config, env_value);
     changed
 }
 
@@ -489,18 +539,187 @@ fn stamped_config_version(config: &serde_json::Map<String, Value>) -> Option<u32
     u32::try_from(number).ok()
 }
 
+/// Whether a JSON scalar counts as a set platform credential.
+fn config_credential_set(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Number(_) => true,
+        _ => false,
+    }
+}
+
+/// Python-style truthiness for one raw JSON config value.
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+    }
+}
+
+/// Read one `platforms.irc` credential field from `extra` or its promoted
+/// top-level key, matching the upstream platform config shape.
+fn irc_block_credential(block: &serde_json::Map<String, Value>, field: &str) -> bool {
+    if let Some(value) = block
+        .get("extra")
+        .and_then(Value::as_object)
+        .and_then(|extra| extra.get(field))
+        && config_credential_set(value)
+    {
+        return true;
+    }
+    block.get(field).is_some_and(config_credential_set)
+}
+
+/// Whether a config list names the `hermes-irc` toolset.
+fn json_list_lists_irc(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| item.as_str() == Some("hermes-irc")),
+        Value::String(text) if text.trim().starts_with('[') => {
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text.trim())
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .as_sequence()
+                        .map(|items| items.iter().any(|item| item.as_str() == Some("hermes-irc")))
+                })
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the raw config shows core-era IRC use.
+fn left_core_irc_in_use(
+    config: &serde_json::Map<String, Value>,
+    env_value: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    if let Some(disabled) = config
+        .get("plugins")
+        .and_then(|plugins| plugins.get("disabled"))
+        .and_then(Value::as_array)
+        && disabled.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|name| matches!(name, "platforms/irc" | "irc-platform"))
+        })
+    {
+        return false;
+    }
+    let block = config
+        .get("platforms")
+        .and_then(|platforms| platforms.get("irc"))
+        .and_then(Value::as_object);
+    let explicit_off = block
+        .is_some_and(|block| block.get("enabled").is_some() && !json_truthy(block.get("enabled")));
+    if !explicit_off {
+        if let Some(block) = block {
+            let block_on = match block.get("enabled") {
+                Some(enabled) => json_truthy(Some(enabled)),
+                None => block.get("token").is_some_and(config_credential_set),
+            };
+            if block_on {
+                return true;
+            }
+            let server = irc_block_credential(block, "server")
+                || env_value("IRC_SERVER").is_some_and(|value| !value.trim().is_empty());
+            let channel = irc_block_credential(block, "channel")
+                || env_value("IRC_CHANNEL").is_some_and(|value| !value.trim().is_empty());
+            if server && channel {
+                return true;
+            }
+        } else {
+            let server = env_value("IRC_SERVER").is_some_and(|value| !value.trim().is_empty());
+            let channel = env_value("IRC_CHANNEL").is_some_and(|value| !value.trim().is_empty());
+            if server && channel {
+                return true;
+            }
+        }
+    }
+    if let Some(rows) = config.get("platform_toolsets").and_then(Value::as_object) {
+        for (name, selection) in rows {
+            if name != "irc" && json_list_lists_irc(selection) {
+                return true;
+            }
+        }
+    }
+    config.get("toolsets").is_some_and(json_list_lists_irc)
+}
+
+/// Add `irc` to `_left_core_used` when the raw config or profile environment
+/// shows core-era IRC use. Idempotent: returns whether the list changed.
+pub fn record_left_core_irc_used(
+    config: &mut serde_json::Map<String, Value>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let in_use = left_core_irc_in_use(config, &env_value);
+    if !in_use {
+        return false;
+    }
+    let entry = config
+        .entry("_left_core_used".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(list) = entry.as_array_mut() else {
+        return false;
+    };
+    if list.iter().any(|entry| entry.as_str() == Some("irc")) {
+        return false;
+    }
+    list.push(Value::String("irc".to_owned()));
+    true
+}
+
+/// Record IRC use read from `source` into `target`, preserving existing entries.
+fn record_left_core_irc_used_from(
+    source: &serde_json::Map<String, Value>,
+    target: &mut serde_json::Map<String, Value>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if !left_core_irc_in_use(source, &env_value) {
+        return false;
+    }
+    let entry = target
+        .entry("_left_core_used".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(list) = entry.as_array_mut() else {
+        return false;
+    };
+    if list.iter().any(|entry| entry.as_str() == Some("irc")) {
+        return false;
+    }
+    list.push(Value::String("irc".to_owned()));
+    true
+}
+
 /// Apply first-stamp migration behavior without overwriting a fresh edit.
 ///
 /// The seeded value is read from `on_disk`; only `to_write` is changed. A
-/// caller-provided `stt.local.model` assignment is preserved. A configuration
-/// that already carries a `_config_version` stamp is left untouched entirely:
-/// an unrelated save can stamp an old config before post-update runs, and a
-/// first-stamp pass must never reset choices that were made on a stamped
-/// configuration or move its version backwards.
+/// caller-provided `stt.local.model` assignment is preserved. An unversioned
+/// legacy home that already configured IRC records `_left_core_used` before
+/// the version stamp is written. A configuration that already carries a
+/// `_config_version` stamp is left untouched entirely: an unrelated save can
+/// stamp an old config before post-update runs, and a first-stamp pass must
+/// never reset choices that were made on a stamped configuration or move its
+/// version backwards.
 pub fn note_first_config_stamp(
     on_disk: &Value,
     to_write: &mut serde_json::Map<String, Value>,
     preserve_keys: &BTreeSet<String>,
+) {
+    note_first_config_stamp_with_env(on_disk, to_write, preserve_keys, |_| None);
+}
+
+/// First-stamp migration with an explicit profile-environment lookup for the
+/// v68 left-core IRC record.
+pub fn note_first_config_stamp_with_env(
+    on_disk: &Value,
+    to_write: &mut serde_json::Map<String, Value>,
+    preserve_keys: &BTreeSet<String>,
+    env_value: impl Fn(&str) -> Option<String>,
 ) {
     if on_disk.get("_config_version").is_some() {
         return;
@@ -516,10 +735,84 @@ pub fn note_first_config_stamp(
     if seeded && !preserve_keys.contains("stt.local.model") {
         let _ = drop_seeded_whisper(to_write);
     }
+    if let Some(source) = on_disk.as_object() {
+        let _ = record_left_core_irc_used_from(source, to_write, env_value);
+    }
     to_write.insert(
         "_config_version".to_owned(),
         Value::from(CURRENT_CONFIG_VERSION),
     );
+}
+
+/// Migrate a raw `config.yaml` through all pending config versions.
+///
+/// The profile `.env` supplies IRC environment keys for the v68 record step.
+/// Missing or empty files are left untouched; a changed file is published
+/// atomically with owner-only permissions.
+///
+/// # Errors
+///
+/// Returns an error when the config cannot be read safely, is not valid YAML,
+/// or cannot be rewritten atomically.
+pub fn migrate_config_file(path: &Path) -> HermesResult<bool> {
+    let home = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let named_profile = home
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|parent| parent == crate::profiles::PROFILES_DIR_NAME);
+    let env_path = home.join(".env");
+    let env_scope = crate::secrets::SecretScope::load(&env_path, !named_profile)?;
+    migrate_config_file_with_env(path, |key| {
+        env_scope.get(key).map(|value| value.to_string())
+    })
+}
+
+/// Migrate a raw `config.yaml` with an explicit profile-environment lookup.
+///
+/// # Errors
+///
+/// Returns an error when the config cannot be read safely, is not valid YAML,
+/// or cannot be rewritten atomically.
+pub fn migrate_config_file_with_env(
+    path: &Path,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> HermesResult<bool> {
+    let Some(raw) = crate::paths::read_regular_string_bounded(
+        path,
+        crate::paths::MAX_YAML_FILE_BYTES,
+        "config file",
+    )?
+    else {
+        return Ok(false);
+    };
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+    crate::yaml::reject_yaml_aliases(&raw)?;
+    let document: Value = serde_yaml_ng::from_str(&raw)?;
+    let Some(mut mapping) = document.as_object().cloned() else {
+        return Ok(false);
+    };
+    if !migrate_config_versions(&mut mapping, env_value) {
+        return Ok(false);
+    }
+    let yaml = serde_yaml_ng::to_string(&Value::Object(mapping))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::paths::ensure_private_dir(parent)?;
+    }
+    let tmp = path.with_extension(format!("yaml.migrate.{}", uuid::Uuid::new_v4()));
+    crate::paths::write_private_new(&tmp, yaml.as_bytes())?;
+    let mut guard = crate::paths::TempFileGuard::new(&tmp);
+    std::fs::rename(&tmp, path)?;
+    crate::paths::sync_parent_directory_best_effort(path);
+    guard.disarm();
+    Ok(true)
 }
 
 /// Version a configuration must reach before an edit can safely be written.
@@ -531,7 +824,7 @@ pub fn note_first_config_stamp(
 #[must_use]
 pub fn version_before_choice(key: &str, value: &str) -> u32 {
     if key == "stt.local.model" && value.trim() == LEGACY_SEEDED_LOCAL_STT_MODEL {
-        return CURRENT_CONFIG_VERSION;
+        return STT_MODEL_CONFIG_VERSION;
     }
     if requires_lsp_migration(key, value) {
         60
@@ -6965,6 +7258,93 @@ mod wave66a_config_tests {
     }
 
     #[test]
+    fn version_68_keeps_an_explicit_base_model_when_crossing_from_67() {
+        let mut config = json!({
+            "_config_version": 67,
+            "stt": {"local": {"model": "base"}},
+            "display": {"language": "en"}
+        });
+        assert!(!migrate_config_version_67(config.as_object_mut().unwrap()));
+        assert!(migrate_config_version_68(
+            config.as_object_mut().unwrap(),
+            |_| None
+        ));
+        assert_eq!(config["_config_version"], 68);
+        assert_eq!(config["stt"]["local"]["model"], "base");
+        assert_eq!(config["display"]["language"], "en");
+        assert!(!migrate_config_version_68(
+            config.as_object_mut().unwrap(),
+            |_| None
+        ));
+    }
+
+    #[test]
+    fn version_68_records_irc_use_idempotently_before_stamping() {
+        let mut from_env = json!({
+            "_config_version": 67,
+            "provider": "openai"
+        });
+        let env = |key: &str| match key {
+            "IRC_SERVER" => Some("irc.example.org".to_owned()),
+            "IRC_CHANNEL" => Some("#hermes".to_owned()),
+            _ => None,
+        };
+        assert!(migrate_config_version_68(
+            from_env.as_object_mut().unwrap(),
+            env
+        ));
+        assert_eq!(from_env["_config_version"], 68);
+        assert_eq!(from_env["_left_core_used"], json!(["irc"]));
+        assert!(!migrate_config_version_68(
+            from_env.as_object_mut().unwrap(),
+            env
+        ));
+        assert_eq!(from_env["_left_core_used"], json!(["irc"]));
+
+        let mut from_config = json!({
+            "_config_version": 66,
+            "platforms": {
+                "irc": {"extra": {"server": "irc.example.org", "channel": "#hermes"}}
+            }
+        });
+        assert!(migrate_config_versions(
+            from_config.as_object_mut().unwrap(),
+            |_| None
+        ));
+        assert_eq!(from_config["_config_version"], 68);
+        assert_eq!(from_config["_left_core_used"], json!(["irc"]));
+
+        // Partial credentials alone do not record core-era IRC use.
+        let mut partial = json!({"_config_version": 67});
+        assert!(migrate_config_version_68(
+            partial.as_object_mut().unwrap(),
+            |key| (key == "IRC_SERVER").then(|| "irc.example.org".to_owned())
+        ));
+        assert_eq!(partial["_config_version"], 68);
+        assert!(partial.get("_left_core_used").is_none());
+    }
+
+    #[test]
+    fn first_stamp_records_irc_on_an_unversioned_legacy_home() {
+        let on_disk = json!({
+            "platforms": {
+                "irc": {"enabled": true}
+            },
+            "stt": {"local": {"model": "base"}}
+        });
+        let mut to_write = on_disk.clone();
+        note_first_config_stamp_with_env(
+            &on_disk,
+            to_write.as_object_mut().unwrap(),
+            &BTreeSet::new(),
+            |_| None,
+        );
+        assert_eq!(to_write["_config_version"], CURRENT_CONFIG_VERSION);
+        assert_eq!(to_write["_left_core_used"], json!(["irc"]));
+        assert!(to_write["stt"].get("local").is_none());
+    }
+
+    #[test]
     fn stamped_configs_keep_their_choices_and_stamp() {
         // A stamped configuration keeps an explicit `stt.local.model: base`
         // through a first-stamp pass: only values carried over from an
@@ -6982,7 +7362,8 @@ mod wave66a_config_tests {
         assert_eq!(to_write["stt"]["local"]["model"], "base");
         assert_eq!(to_write["_config_version"], 67);
 
-        // Version 68 is never downgraded to 67 and its choices are untouched.
+        // A configuration stamped at the current version (68, the left-core
+        // IRC record step) is never downgraded and its choices are untouched.
         let mut sixty_eight = json!({
             "_config_version": 68,
             "stt": {"local": {"model": "base"}}
@@ -6990,8 +7371,28 @@ mod wave66a_config_tests {
         assert!(!migrate_config_version_67(
             sixty_eight.as_object_mut().unwrap()
         ));
+        assert!(!migrate_config_version_68(
+            sixty_eight.as_object_mut().unwrap(),
+            |_| None
+        ));
         assert_eq!(sixty_eight["_config_version"], 68);
         assert_eq!(sixty_eight["stt"]["local"]["model"], "base");
+
+        // A home stamped one version back keeps its explicit model when the
+        // v68 left-core step advances the stamp.
+        let mut sixty_seven = json!({
+            "_config_version": 67,
+            "stt": {"local": {"model": "base"}}
+        });
+        assert!(!migrate_config_version_67(
+            sixty_seven.as_object_mut().unwrap()
+        ));
+        assert!(migrate_config_version_68(
+            sixty_seven.as_object_mut().unwrap(),
+            |_| None
+        ));
+        assert_eq!(sixty_seven["_config_version"], CURRENT_CONFIG_VERSION);
+        assert_eq!(sixty_seven["stt"]["local"]["model"], "base");
 
         // A stamp the migration cannot read fails closed without rewriting.
         let mut unreadable = json!({
@@ -7001,15 +7402,20 @@ mod wave66a_config_tests {
         assert!(!migrate_config_version_67(
             unreadable.as_object_mut().unwrap()
         ));
+        assert!(!migrate_config_version_68(
+            unreadable.as_object_mut().unwrap(),
+            |_| None
+        ));
         assert_eq!(unreadable["_config_version"], "sixty-seven");
         assert_eq!(unreadable["stt"]["local"]["model"], "base");
 
-        // An unstamped file still migrates.
+        // An unstamped file still migrates to the current version.
         let mut unstamped = json!({"stt": {"local": {"model": "base"}}});
-        assert!(migrate_config_version_67(
-            unstamped.as_object_mut().unwrap()
+        assert!(migrate_config_versions(
+            unstamped.as_object_mut().unwrap(),
+            |_| None
         ));
-        assert_eq!(unstamped["_config_version"], 67);
+        assert_eq!(unstamped["_config_version"], CURRENT_CONFIG_VERSION);
         assert!(unstamped["stt"].get("local").is_none());
     }
 
@@ -7020,7 +7426,7 @@ mod wave66a_config_tests {
         let preserved = BTreeSet::from(["stt.local.model".to_owned()]);
         note_first_config_stamp(&on_disk, to_write.as_object_mut().unwrap(), &preserved);
         assert_eq!(to_write["stt"]["local"]["model"], "base");
-        assert_eq!(to_write["_config_version"], 67);
+        assert_eq!(to_write["_config_version"], CURRENT_CONFIG_VERSION);
 
         let mut inherited = to_write.clone();
         note_first_config_stamp(

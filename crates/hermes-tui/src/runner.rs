@@ -19,7 +19,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use hermes_core::{AgentEvent, ApprovalChoice, HermesError, HermesResult, is_steer_refusal};
+use hermes_core::{
+    AgentEvent, ApprovalChoice, HermesError, HermesResult, SessionId, is_steer_refusal,
+};
 use hermes_security::Redactor;
 use hermes_security::redact::{ensure_owner_only_history_file, prompt_carries_credential};
 use ratatui::Terminal;
@@ -212,6 +214,48 @@ pub trait TuiDriver: Send + Sync {
         })
     }
 
+    /// Apply a live `/reasoning [--global|--session] <effort>` to the active
+    /// session through the driver's `slash.exec` route.
+    ///
+    /// The update must reach the live session's agent immediately - not a
+    /// slash-worker copy - so the very next turn runs under the new effort.
+    /// `global` names the upstream `--global` scope, which persists the pick
+    /// in the profile configuration instead of the live session only.
+    /// Defaults to failing closed with [`HermesError::Validation`] so the
+    /// interface never records an effort the live session does not run under.
+    fn set_reasoning_effort(
+        &self,
+        _effort: String,
+        _global: bool,
+    ) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async {
+            Err(HermesError::Validation(
+                "Reasoning effort changes are not supported by the active driver.".to_owned(),
+            ))
+        })
+    }
+
+    /// Return the target session's override or the configured default effort.
+    fn session_reasoning_effort(&self, _session_id: &SessionId) -> Option<String> {
+        None
+    }
+
+    /// Apply a live `/yolo [on|off]` to the active session through the
+    /// driver's `slash.exec` route.
+    ///
+    /// `None` toggles the session's current approval state. The update must
+    /// reach the live session's approval gate immediately - never a
+    /// slash-worker copy - so the next gated call is decided under the new
+    /// mode. Defaults to returning an informative notice so existing drivers
+    /// remain source-compatible.
+    fn set_session_yolo(&self, _enabled: Option<bool>) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async {
+            Ok(Some(
+                "Approval commands are not supported by the active driver.".to_owned(),
+            ))
+        })
+    }
+
     /// Return a redacted status summary for the active session, or `None` to
     /// fall back to [`AppState::status_summary`].
     fn status_summary(&self) -> DriverFuture<'_, Option<String>> {
@@ -345,7 +389,10 @@ pub async fn run_interactive_tui(
     let mut needs_redraw = true;
 
     loop {
-        if drain_events_bounded(&mut state, &mut events, MAX_EVENTS_PER_FRAME) > 0 {
+        let (drained, session_switched) =
+            drain_events_bounded_with_switch(&mut state, &mut events, MAX_EVENTS_PER_FRAME);
+        if drained > 0 {
+            sync_switched_reasoning(&mut state, &driver, session_switched);
             needs_redraw = true;
         }
         if flush_pending_denials(&mut state, &driver).await > 0 {
@@ -391,7 +438,9 @@ pub async fn run_interactive_tui(
             },
             maybe_event = events.recv(), if !events_closed => {
                 if let Some(event) = maybe_event {
+                    let session_switched = matches!(&event, AgentEvent::SessionSwitched { .. });
                     state.apply_agent_event(event);
+                    sync_switched_reasoning(&mut state, &driver, session_switched);
                     needs_redraw = true;
                     flush_pending_denials(&mut state, &driver).await;
                 } else {
@@ -407,6 +456,16 @@ pub async fn run_interactive_tui(
     terminal.show_cursor()?;
     guard.restore()?;
     Ok(())
+}
+
+fn sync_switched_reasoning(
+    state: &mut AppState,
+    driver: &Arc<dyn TuiDriver>,
+    session_switched: bool,
+) {
+    if session_switched {
+        state.reasoning_effort = driver.session_reasoning_effort(&state.session_id);
+    }
 }
 
 /// Mark the active turn idle and surface an error banner when the agent event
@@ -524,8 +583,14 @@ pub(crate) async fn dispatch_action(
             }
         }
         UiAction::ChangeModel(payload) => {
-            if let Err(error) = driver.change_model(payload).await {
-                report_driver_error(state, &error);
+            let reasoning = payload.reasoning.clone();
+            match driver.change_model(payload).await {
+                Ok(()) => {
+                    if reasoning.is_some() {
+                        state.reasoning_effort = reasoning;
+                    }
+                }
+                Err(error) => report_driver_error(state, &error),
             }
         }
         UiAction::Compact => apply_optional_notice(state, driver.compact().await),
@@ -534,56 +599,29 @@ pub(crate) async fn dispatch_action(
         UiAction::ForkSession(label) => {
             apply_optional_notice(state, driver.fork_session(label).await);
         }
-        UiAction::SetPlanMode(enabled) => match driver.set_plan_mode(enabled).await {
-            Ok(notice) => {
-                state.plan_mode = enabled;
-                let message = notice.unwrap_or_else(|| {
-                    if enabled {
-                        "Plan mode is ON (read-only).".to_owned()
-                    } else {
-                        "Plan mode is OFF.".to_owned()
-                    }
-                });
-                report_driver_notice(state, "info", &message);
-            }
-            Err(error) => report_driver_notice(state, "warn", &error.to_string()),
-        },
+        UiAction::SetPlanMode(enabled) => {
+            apply_plan_mode(state, driver, enabled).await;
+        }
         UiAction::Approvals(command) => {
             apply_optional_notice(state, driver.approvals(command).await);
         }
-        UiAction::ShowStatus => match driver.status_summary().await {
-            Ok(Some(summary)) => report_driver_notice(state, "info", &summary),
-            Ok(None) => {
-                let summary = state.status_summary();
-                report_driver_notice(state, "info", &summary);
-            }
-            Err(error) => report_driver_error(state, &error),
-        },
+        UiAction::SetReasoningEffort { effort, global } => {
+            apply_reasoning_effort(state, driver, effort, global).await;
+        }
+        UiAction::SetReasoningDisplay(_) | UiAction::ChangeTheme(_) => {
+            // Interface-owned display and theme mutations are already applied to `state`.
+        }
+        UiAction::SetSessionYolo(enabled) => {
+            apply_optional_notice(state, driver.set_session_yolo(enabled).await);
+        }
+        UiAction::ShowStatus => apply_status_summary(state, driver).await,
         UiAction::ShowCron => apply_optional_notice(state, driver.cron_summary().await),
         UiAction::ShowHooks => apply_optional_notice(state, driver.hooks_summary().await),
         UiAction::ShowAgents => apply_optional_notice(state, driver.agents_summary().await),
-        UiAction::ChangeTheme(_) => {
-            // Theme mutation is already reflected in `state.theme` / `state.palette`.
-        }
         UiAction::Quit => {
-            let active_approval =
-                if let ModalKind::Approval { call_id, .. } = std::mem::take(&mut state.modal) {
-                    Some(call_id)
-                } else {
-                    None
-                };
-            let mut denial: HermesResult<()> = Ok(());
-            if let Some(call_id) = active_approval {
-                denial = driver
-                    .respond_approval_for_call(&call_id, ApprovalChoice::Deny)
-                    .await;
+            if quit_session(state, driver).await {
+                return true;
             }
-            if let Err(error) = denial {
-                report_driver_error(state, &error);
-            }
-            flush_pending_denials(state, driver).await;
-            let _ = driver.cancel().await;
-            return true;
         }
     }
     false
@@ -595,27 +633,38 @@ pub(crate) async fn dispatch_action(
 /// segment, leaving later deltas for the next frame so that first paint does
 /// not wait for the rest of the batch.  A paint request left by an event handled
 /// directly by the select branch also defers the whole batch by one frame.
+#[cfg(test)]
 pub(crate) fn drain_events_bounded(
     state: &mut AppState,
     events: &mut TuiEventReceiver,
     max_events: usize,
 ) -> usize {
+    drain_events_bounded_with_switch(state, events, max_events).0
+}
+
+fn drain_events_bounded_with_switch(
+    state: &mut AppState,
+    events: &mut TuiEventReceiver,
+    max_events: usize,
+) -> (usize, bool) {
     if state.take_immediate_paint() {
-        return 0;
+        return (0, false);
     }
 
     let mut drained = 0;
+    let mut session_switched = false;
     while drained < max_events {
         let Ok(event) = events.try_recv() else {
             break;
         };
+        session_switched |= matches!(&event, AgentEvent::SessionSwitched { .. });
         state.apply_agent_event(event);
         drained += 1;
         if state.take_immediate_paint() {
             break;
         }
     }
-    drained
+    (drained, session_switched)
 }
 
 /// Explicitly deny any approval prompts superseded by newer events.
@@ -683,6 +732,92 @@ fn apply_optional_notice(state: &mut AppState, result: HermesResult<Option<Strin
         Ok(None) => {}
         Err(error) => report_driver_error(state, &error),
     }
+}
+
+/// Apply one live `/reasoning <effort>` through the driver.
+///
+/// The interface's own effort record moves only when the driver reports the
+/// update as applied: an unsupported or failing driver must never leave the
+/// interface claiming an effort the live session does not run under. A
+/// `--global` pick persists for future sessions and applies on restart, so it
+/// leaves the live session - and the interface's record of it - unchanged.
+async fn apply_reasoning_effort(
+    state: &mut AppState,
+    driver: &Arc<dyn TuiDriver>,
+    effort: String,
+    global: bool,
+) {
+    match driver.set_reasoning_effort(effort.clone(), global).await {
+        Ok(notice) => {
+            if !global {
+                state.reasoning_effort = Some(effort.clone());
+            }
+            let message = notice.unwrap_or_else(|| format!("Reasoning effort set to {effort}."));
+            report_driver_notice(state, "info", &message);
+        }
+        Err(error) => report_driver_error(state, &error),
+    }
+}
+
+/// Apply one `/plan` toggle through the driver.
+///
+/// The interface's own plan-mode record moves only when the driver reports
+/// the update as applied, so the indicator never claims a mode the live
+/// session does not enforce. A refusal is a warning, not an error: refusing
+/// read-only mode when it cannot be enforced is the driver working.
+async fn apply_plan_mode(state: &mut AppState, driver: &Arc<dyn TuiDriver>, enabled: bool) {
+    match driver.set_plan_mode(enabled).await {
+        Ok(notice) => {
+            state.plan_mode = enabled;
+            let message = notice.unwrap_or_else(|| {
+                if enabled {
+                    "Plan mode is ON (read-only).".to_owned()
+                } else {
+                    "Plan mode is OFF.".to_owned()
+                }
+            });
+            report_driver_notice(state, "info", &message);
+        }
+        Err(error) => report_driver_notice(state, "warn", &error.to_string()),
+    }
+}
+
+/// Display the active session's status summary, falling back to the
+/// interface's own summary when the driver offers none.
+async fn apply_status_summary(state: &mut AppState, driver: &Arc<dyn TuiDriver>) {
+    match driver.status_summary().await {
+        Ok(Some(summary)) => report_driver_notice(state, "info", &summary),
+        Ok(None) => {
+            let summary = state.status_summary();
+            report_driver_notice(state, "info", &summary);
+        }
+        Err(error) => report_driver_error(state, &error),
+    }
+}
+
+/// Deny the active approval, flush superseded denials, and cancel the turn.
+///
+/// Returns whether the session asked to quit, which alone ends the
+/// interactive loop.
+async fn quit_session(state: &mut AppState, driver: &Arc<dyn TuiDriver>) -> bool {
+    let active_approval =
+        if let ModalKind::Approval { call_id, .. } = std::mem::take(&mut state.modal) {
+            Some(call_id)
+        } else {
+            None
+        };
+    let mut denial: HermesResult<()> = Ok(());
+    if let Some(call_id) = active_approval {
+        denial = driver
+            .respond_approval_for_call(&call_id, ApprovalChoice::Deny)
+            .await;
+    }
+    if let Err(error) = denial {
+        report_driver_error(state, &error);
+    }
+    flush_pending_denials(state, driver).await;
+    let _ = driver.cancel().await;
+    true
 }
 
 /// Display a driver notice after redacting secrets and stripping C0/C1 control
@@ -1266,9 +1401,161 @@ mod tests {
         .await;
         assert!(!quit);
         assert!(!state.has_queued_next_prompt());
-        assert!(driver.submitted.lock().unwrap().is_empty());
+        assert_eq!(driver.submitted.lock().unwrap().len(), 0);
         let (level, _) = state.status_banner.clone().unwrap();
         assert_eq!(level, "error");
+    }
+
+    /// A driver whose live reasoning route can be made to fail.
+    struct SwitchableReasoningDriver {
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl TuiDriver for SwitchableReasoningDriver {
+        fn submit_prompt(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, _choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+
+        fn change_model(&self, payload: CanonicalModelPayload) -> DriverFuture<'_, ()> {
+            let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(HermesError::Validation(format!(
+                        "the live route refused model {}",
+                        payload.model
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn set_reasoning_effort(
+            &self,
+            effort: String,
+            _global: bool,
+        ) -> DriverFuture<'_, Option<String>> {
+            let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(HermesError::Validation(
+                        "the live route refused the effort".to_owned(),
+                    ))
+                } else {
+                    Ok(Some(format!("applied {effort}")))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_effort_record_moves_only_when_the_driver_applies_the_update() {
+        let mut state = notice_state();
+        let driver = std::sync::Arc::new(SwitchableReasoningDriver {
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        // A failing live route is an error banner, and the interface never
+        // records an effort the session does not run under.
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SetReasoningEffort {
+                effort: "high".to_owned(),
+                global: false,
+            },
+        )
+        .await;
+        assert_eq!(state.reasoning_effort, None);
+        let (level, _) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "error");
+
+        // The same driver succeeding records the pick.
+        driver
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SetReasoningEffort {
+                effort: "high".to_owned(),
+                global: false,
+            },
+        )
+        .await;
+        assert_eq!(state.reasoning_effort, Some("high".to_owned()));
+
+        // A driver without live reasoning support fails closed and changes
+        // nothing either.
+        let unsupported: std::sync::Arc<dyn TuiDriver> =
+            std::sync::Arc::new(NoCallScopeDriver::default());
+        dispatch_action(
+            &mut state,
+            &unsupported,
+            UiAction::SetReasoningEffort {
+                effort: "low".to_owned(),
+                global: false,
+            },
+        )
+        .await;
+        assert_eq!(state.reasoning_effort, Some("high".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn refused_model_reasoning_does_not_leave_a_phantom_effort() {
+        let mut state = notice_state();
+        state.reasoning_effort = Some("low".to_owned());
+        let driver = std::sync::Arc::new(SwitchableReasoningDriver {
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+        let refused = state
+            .execute_slash_command("/model refused-model --reasoning high")
+            .expect("the model mutation is dispatched");
+        dispatch_action(&mut state, &dyn_driver, refused).await;
+        assert_eq!(state.reasoning_effort, Some("low".to_owned()));
+        assert_eq!(
+            state
+                .status_banner
+                .as_ref()
+                .map(|(level, _)| level.as_str()),
+            Some("error")
+        );
+
+        driver
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let accepted = state
+            .execute_slash_command("/model accepted-model --reasoning high")
+            .expect("the accepted model mutation is dispatched");
+        dispatch_action(&mut state, &dyn_driver, accepted).await;
+        assert_eq!(state.reasoning_effort, Some("high".to_owned()));
     }
 
     #[tokio::test]
@@ -1287,7 +1574,7 @@ mod tests {
         )
         .await;
         assert!(!quit);
-        assert!(driver.fallback_calls.lock().unwrap().is_empty());
+        assert_eq!(driver.fallback_calls.lock().unwrap().len(), 0);
         let (level, message) = state.status_banner.clone().unwrap();
         assert_eq!(level, "error");
         assert!(
@@ -1583,6 +1870,33 @@ mod tests {
             let (_tx, rx) = mpsc::channel(1);
             Box::pin(async move { Ok(rx) })
         }
+
+        fn session_reasoning_effort(&self, _session_id: &SessionId) -> Option<String> {
+            Some("medium".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_same_session_switch_refreshes_reasoning_effort() {
+        let mut state = notice_state();
+        state.reasoning_effort = Some("low".to_owned());
+        let (event_tx, mut events) = mpsc::channel(1);
+        event_tx
+            .try_send(AgentEvent::SessionSwitched {
+                session_id: state.session_id.clone(),
+                title: "Same session".to_owned(),
+                usage: hermes_core::TokenUsage::default(),
+            })
+            .unwrap();
+        let driver = std::sync::Arc::new(ImageDriver::new(false));
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        let (drained, session_switched) =
+            drain_events_bounded_with_switch(&mut state, &mut events, MAX_EVENTS_PER_FRAME);
+        assert_eq!(drained, 1);
+        assert!(session_switched);
+        sync_switched_reasoning(&mut state, &dyn_driver, session_switched);
+        assert_eq!(state.reasoning_effort.as_deref(), Some("medium"));
     }
 
     #[tokio::test]
