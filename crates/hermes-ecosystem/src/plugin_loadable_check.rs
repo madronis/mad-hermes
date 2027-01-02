@@ -382,7 +382,7 @@ fn run_node(node: &Path, args: &[&str], entry: &Path) -> Result<NodeRun, NodeRun
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    if let Ok(system_root) = std::env::var_os("SYSTEMROOT") {
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
         command.env("SYSTEMROOT", system_root);
     }
     let mut child = match command.spawn() {

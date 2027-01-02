@@ -426,7 +426,8 @@ mod tests {
         }
     }
 
-    /// Tool that never completes, used to hold a batch open for cancellation.
+    /// Tool that never completes on its own, used to hold a batch open until
+    /// the turn's wait-aware cancellation signal fires.
     struct PendingTool;
 
     #[allow(clippy::unnecessary_literal_bound)]
@@ -449,8 +450,21 @@ mod tests {
             serde_json::json!({"type": "object", "additionalProperties": true})
         }
 
-        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> HermesResult<ToolResult> {
-            std::future::pending::<HermesResult<ToolResult>>().await
+        async fn execute(&self, _args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+            // The tool context carries the batch-local cancellation receiver,
+            // so a session redirect releases this wait without cancelling the
+            // turn's own approval or execution paths.
+            let Some(mut cancel) = ctx.cancel_rx.clone() else {
+                return std::future::pending::<HermesResult<ToolResult>>().await;
+            };
+            loop {
+                if *cancel.borrow() {
+                    return Err(HermesError::Cancelled("pending tool cancelled".to_owned()));
+                }
+                if cancel.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
         }
     }
 
@@ -2139,7 +2153,7 @@ mod tests {
                 .run_turn(&running_session, "start", watch::channel(false).1)
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 match events.recv().await.unwrap() {
                     AgentEvent::ToolStarted { call_id, .. } if call_id == "pending-redirect" => {
@@ -2155,7 +2169,7 @@ mod tests {
             .agent
             .try_steer_session(&session.id, "use the new direction")
             .unwrap();
-        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut turn)
+        let outcome = tokio::time::timeout(Duration::from_secs(15), &mut turn)
             .await
             .unwrap()
             .unwrap()

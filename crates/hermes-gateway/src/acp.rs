@@ -2641,6 +2641,89 @@ fn rpc_error(
     Value::Object(map)
 }
 
+/// One candidate session row considered by the idle ACP sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpCandidateSessionRow {
+    /// Stored session id the row belongs to.
+    pub logical_id: String,
+    /// Platform source recorded on the row (`acp`, `local`, ...).
+    pub source: String,
+    /// Creation source recorded beside the row, when known.
+    pub created_source: Option<String>,
+    /// Epoch seconds the session ended, when it has ended.
+    pub ended_at: Option<i64>,
+    /// Serialized handoff receipt naming the live ACP target, when present.
+    pub receipt_json: Option<String>,
+}
+
+/// The ACP target session named by one receipt, when it still names one.
+///
+/// Returns `None` for malformed JSON, a non-object `policy`, a
+/// `policy.source` other than `acp`, a non-object `entry`, or a missing,
+/// non-string, or empty `entry.session_id`.
+fn acp_receipt_target(receipt_json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(receipt_json).ok()?;
+    let policy = value.get("policy")?.as_object()?;
+    if policy.get("source").and_then(Value::as_str) != Some("acp") {
+        return None;
+    }
+    let entry = value.get("entry")?.as_object()?;
+    let session_id = entry.get("session_id")?.as_str()?;
+    if session_id.is_empty() {
+        None
+    } else {
+        Some(session_id.to_owned())
+    }
+}
+
+/// Extract `(logical_id, target_session_id)` pairs for one idle ACP sweep.
+///
+/// A row is a sweep candidate when it came from ACP directly, was created by
+/// ACP on the local platform, or is an open legacy local row with no creation
+/// source and no end time. Each candidate's receipt is parsed defensively in
+/// the same single pass: a malformed or moved receipt skips the row cleanly
+/// instead of failing the sweep.
+#[must_use]
+pub fn extract_acp_idle_sweep_targets(rows: &[AcpCandidateSessionRow]) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    for row in rows {
+        let candidate = row.source == "acp"
+            || (row.source == "local"
+                && (row.created_source.as_deref() == Some("acp")
+                    || (row.created_source.is_none() && row.ended_at.is_none())));
+        if !candidate {
+            continue;
+        }
+        let Some(receipt_json) = row.receipt_json.as_deref() else {
+            continue;
+        };
+        if let Some(target) = acp_receipt_target(receipt_json) {
+            targets.push((row.logical_id.clone(), target));
+        }
+    }
+    targets
+}
+
+/// Whether the current receipt still names `expected_target_id` on ACP.
+///
+/// This is the `require_current_target` re-check between the sweep read and
+/// the write: a `/handoff` that retired the receipt or a `/new` that moved it
+/// to a fresh target returns `false`, leaving the row open for the next
+/// sweep instead of writing over a moved session.
+#[must_use]
+pub fn receipt_still_names_acp_target(
+    current_receipt_json: Option<&str>,
+    expected_target_id: &str,
+) -> bool {
+    if expected_target_id.is_empty() {
+        return false;
+    }
+    let Some(receipt_json) = current_receipt_json else {
+        return false;
+    };
+    acp_receipt_target(receipt_json).is_some_and(|target| target == expected_target_id)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::assert_is_empty, clippy::too_many_lines)]
 mod tests {
@@ -6324,5 +6407,164 @@ mod tests {
     async fn post_timeout_panicking_creation_task_cleans_orphaned_session() {
         assert_post_timeout_panicking_creation_cleans_orphaned_session(false).await;
         assert_post_timeout_panicking_creation_cleans_orphaned_session(true).await;
+    }
+
+    fn acp_receipt(session_id: &str) -> String {
+        json!({
+            "policy": {"source": "acp"},
+            "entry": {"session_id": session_id},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn idle_sweep_targets_follow_source_created_source_and_receipt() {
+        let row = |logical_id: &str,
+                   source: &str,
+                   created_source: Option<&str>,
+                   ended_at: Option<i64>,
+                   receipt: Option<String>| AcpCandidateSessionRow {
+            logical_id: logical_id.to_owned(),
+            source: source.to_owned(),
+            created_source: created_source.map(str::to_owned),
+            ended_at,
+            receipt_json: receipt,
+        };
+        let rows = vec![
+            row("acp-one", "acp", None, None, Some(acp_receipt("target-1"))),
+            row(
+                "peer-refresh",
+                "local",
+                Some("acp"),
+                None,
+                Some(acp_receipt("target-2")),
+            ),
+            row(
+                "legacy-open",
+                "local",
+                None,
+                None,
+                Some(acp_receipt("target-3")),
+            ),
+            // An ended legacy row is no longer a sweep candidate.
+            row(
+                "legacy-ended",
+                "local",
+                None,
+                Some(1_700_000_000),
+                Some(acp_receipt("target-4")),
+            ),
+            // A local row created by another surface never sweeps.
+            row(
+                "cli-created",
+                "local",
+                Some("cli"),
+                None,
+                Some(acp_receipt("target-5")),
+            ),
+            row(
+                "other-platform",
+                "telegram",
+                None,
+                None,
+                Some(acp_receipt("target-6")),
+            ),
+            // Defensive receipt parsing: each of these skips cleanly.
+            row("malformed", "acp", None, None, Some("{oops".to_owned())),
+            row(
+                "policy-moved",
+                "acp",
+                None,
+                None,
+                Some(
+                    json!({
+                        "policy": {"source": "local"},
+                        "entry": {"session_id": "target-7"},
+                    })
+                    .to_string(),
+                ),
+            ),
+            row(
+                "entry-not-object",
+                "acp",
+                None,
+                None,
+                Some(
+                    json!({
+                        "policy": {"source": "acp"},
+                        "entry": "target-8",
+                    })
+                    .to_string(),
+                ),
+            ),
+            row(
+                "session-id-not-string",
+                "acp",
+                None,
+                None,
+                Some(
+                    json!({
+                        "policy": {"source": "acp"},
+                        "entry": {"session_id": 7},
+                    })
+                    .to_string(),
+                ),
+            ),
+            row("session-id-empty", "acp", None, None, Some(acp_receipt(""))),
+            row(
+                "session-id-missing",
+                "acp",
+                None,
+                None,
+                Some(json!({"policy": {"source": "acp"}}).to_string()),
+            ),
+            row("receipt-missing", "acp", None, None, None),
+        ];
+        assert_eq!(
+            extract_acp_idle_sweep_targets(&rows),
+            vec![
+                ("acp-one".to_owned(), "target-1".to_owned()),
+                ("peer-refresh".to_owned(), "target-2".to_owned()),
+                ("legacy-open".to_owned(), "target-3".to_owned()),
+            ]
+        );
+        assert_eq!(extract_acp_idle_sweep_targets(&[]), Vec::new());
+    }
+
+    #[test]
+    fn receipt_recheck_refuses_moved_or_retired_targets() {
+        assert!(receipt_still_names_acp_target(
+            Some(&acp_receipt("target-1")),
+            "target-1"
+        ));
+        assert!(!receipt_still_names_acp_target(
+            Some(&acp_receipt("target-1")),
+            "target-2"
+        ));
+        assert!(!receipt_still_names_acp_target(
+            Some(&acp_receipt("target-1")),
+            ""
+        ));
+
+        // A `/new` moved the receipt to a fresh target between the sweep read
+        // and the write.
+        assert!(!receipt_still_names_acp_target(
+            Some(&acp_receipt("target-2")),
+            "target-1"
+        ));
+
+        // A `/handoff` retired the receipt entirely.
+        assert!(!receipt_still_names_acp_target(None, "target-1"));
+
+        // A retired receipt no longer names ACP at all.
+        let retired = json!({
+            "policy": {"source": "local"},
+            "entry": {"session_id": "target-1"},
+        })
+        .to_string();
+        assert!(!receipt_still_names_acp_target(Some(&retired), "target-1"));
+
+        // Malformed JSON never names a target.
+        assert!(!receipt_still_names_acp_target(Some("{oops"), "target-1"));
     }
 }

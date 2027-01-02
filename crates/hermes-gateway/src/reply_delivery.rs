@@ -300,6 +300,142 @@ pub fn is_producer_notice_kind(kind: &str) -> bool {
     PRODUCER_NOTICE_DISPLAY_KINDS.contains(&kind)
 }
 
+/// Owner identity pinned beside a live DM intent file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedLiveDmOwner {
+    /// Profile home the pinned live session belongs to.
+    pub profile_home: String,
+    /// Session that requested the delivery.
+    pub session_id: String,
+    /// Delivery lease held while the live send was in flight.
+    pub lease_id: String,
+    /// Live session the earlier attempt may have admitted the message to.
+    pub live_session_id: String,
+}
+
+/// The pinned intent record read from a `<dm>.live.json` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedLiveDmIntent {
+    /// Owner identity the pin belongs to.
+    pub owner: PinnedLiveDmOwner,
+    /// Message text the earlier attempt may have admitted.
+    pub message: String,
+    /// Delivery id the earlier attempt used.
+    pub delivery_id: String,
+}
+
+/// Why a pinned live DM intent file could not be trusted.
+///
+/// `ambiguous_no_resend` is always `true`: the earlier attempt may already
+/// have admitted the message, so the sender must NOT resend, and the evidence
+/// file is never deleted by the reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTargetIntentInvalidError {
+    /// File name of the intent path that failed validation.
+    pub file_name: String,
+    /// Always `true`; see the type documentation.
+    pub ambiguous_no_resend: bool,
+    /// Human-readable validation failure detail.
+    pub detail: String,
+}
+
+/// The file name used to identify an intent path in errors.
+fn pinned_intent_file_name(intent_path: &std::path::Path) -> String {
+    intent_path.file_name().map_or_else(
+        || intent_path.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Build the always-ambiguous error for one unreadable intent file.
+fn invalid_pinned_intent(
+    intent_path: &std::path::Path,
+    detail: impl Into<String>,
+) -> LiveTargetIntentInvalidError {
+    LiveTargetIntentInvalidError {
+        file_name: pinned_intent_file_name(intent_path),
+        ambiguous_no_resend: true,
+        detail: detail.into(),
+    }
+}
+
+/// Read and validate a pinned live DM intent file.
+///
+/// Accepts an optional leading UTF-8 BOM. Any I/O, UTF-8, syntax, or schema
+/// mismatch maps to [`LiveTargetIntentInvalidError`] with
+/// `ambiguous_no_resend: true`; `intent_path` is never deleted or modified
+/// because the earlier attempt may already have admitted the message.
+pub fn read_pinned_live_dm_intent(
+    intent_path: &std::path::Path,
+) -> Result<PinnedLiveDmIntent, LiveTargetIntentInvalidError> {
+    let bytes = std::fs::read(intent_path).map_err(|error| {
+        invalid_pinned_intent(
+            intent_path,
+            format!("intent file could not be read: {error}"),
+        )
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| invalid_pinned_intent(intent_path, "intent file is not valid UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        invalid_pinned_intent(
+            intent_path,
+            format!("intent file is not valid JSON: {error}"),
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        invalid_pinned_intent(intent_path, "intent file must contain a JSON object")
+    })?;
+    let owner_value = object.get("owner").ok_or_else(|| {
+        invalid_pinned_intent(intent_path, "intent file is missing the owner object")
+    })?;
+    let owner_object = owner_value
+        .as_object()
+        .ok_or_else(|| invalid_pinned_intent(intent_path, "intent owner must be a JSON object"))?;
+    let profile_home = owner_object
+        .get("profile_home")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_pinned_intent(intent_path, "intent owner profile_home must be a string")
+        })?;
+    if profile_home.trim().is_empty() {
+        return Err(invalid_pinned_intent(
+            intent_path,
+            "intent owner profile_home must be non-empty",
+        ));
+    }
+    let owner_field = |name: &str| {
+        owner_object
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid_pinned_intent(intent_path, format!("intent owner {name} must be a string"))
+            })
+    };
+    let owner = PinnedLiveDmOwner {
+        profile_home: profile_home.to_owned(),
+        session_id: owner_field("session_id")?,
+        lease_id: owner_field("lease_id")?,
+        live_session_id: owner_field("live_session_id")?,
+    };
+    let message = object
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_pinned_intent(intent_path, "intent message must be a string"))?
+        .to_owned();
+    let delivery_id = object
+        .get("delivery_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_pinned_intent(intent_path, "intent delivery_id must be a string"))?
+        .to_owned();
+    Ok(PinnedLiveDmIntent {
+        owner,
+        message,
+        delivery_id,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -507,5 +643,82 @@ mod tests {
         assert_eq!(prompt.get("title"), Some(&json!("Publish release?")));
         assert!(is_producer_notice_kind("process_complete"));
         assert!(!is_producer_notice_kind("user"));
+    }
+
+    fn pinned_intent_json() -> Value {
+        json!({
+            "owner": {
+                "profile_home": "/profiles/alpha",
+                "session_id": "session-1",
+                "lease_id": "lease-1",
+                "live_session_id": "live-1",
+            },
+            "message": "hello there",
+            "delivery_id": "delivery-1",
+        })
+    }
+
+    fn expected_pinned_intent() -> PinnedLiveDmIntent {
+        PinnedLiveDmIntent {
+            owner: PinnedLiveDmOwner {
+                profile_home: "/profiles/alpha".to_owned(),
+                session_id: "session-1".to_owned(),
+                lease_id: "lease-1".to_owned(),
+                live_session_id: "live-1".to_owned(),
+            },
+            message: "hello there".to_owned(),
+            delivery_id: "delivery-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn pinned_live_dm_intent_accepts_utf8_and_bom_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("alpha.live.json");
+        std::fs::write(&path, pinned_intent_json().to_string()).unwrap();
+        assert_eq!(
+            read_pinned_live_dm_intent(&path).unwrap(),
+            expected_pinned_intent()
+        );
+
+        // An optional leading UTF-8 BOM is stripped before parsing.
+        std::fs::write(&path, format!("\u{feff}{}", pinned_intent_json())).unwrap();
+        assert_eq!(
+            read_pinned_live_dm_intent(&path).unwrap(),
+            expected_pinned_intent()
+        );
+    }
+
+    #[test]
+    fn corrupt_pinned_live_dm_intents_fail_without_touching_the_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bravo.live.json");
+        let corrupt: Vec<Vec<u8>> = vec![
+            b"{\"owner\": {\"profile_home\"".to_vec(),
+            b"\xff\xfe\x00bad".to_vec(),
+            b"{\"owner\": {\"session_id\": \"s\"}}".to_vec(),
+            b"{\"owner\": {\"profile_home\": \"   \", \"session_id\": \"s\", \"lease_id\": \"l\", \"live_session_id\": \"v\"}, \"message\": \"m\", \"delivery_id\": \"d\"}".to_vec(),
+            b"{\"owner\": {\"profile_home\": \"/p\", \"session_id\": \"s\", \"lease_id\": \"l\", \"live_session_id\": \"v\"}, \"delivery_id\": \"d\"}".to_vec(),
+            b"[]".to_vec(),
+        ];
+        for raw in &corrupt {
+            std::fs::write(&path, raw).unwrap();
+            let error = read_pinned_live_dm_intent(&path).unwrap_err();
+            assert!(error.ambiguous_no_resend, "{error:?}");
+            assert_eq!(error.file_name, "bravo.live.json");
+            assert_ne!(error.detail, "");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                *raw,
+                "the corrupt evidence file must stay untouched"
+            );
+        }
+
+        // A missing file is also an ambiguous failure, and never a deletion.
+        let missing = temp.path().join("missing.live.json");
+        let error = read_pinned_live_dm_intent(&missing).unwrap_err();
+        assert!(error.ambiguous_no_resend);
+        assert_eq!(error.file_name, "missing.live.json");
+        assert!(!missing.exists());
     }
 }

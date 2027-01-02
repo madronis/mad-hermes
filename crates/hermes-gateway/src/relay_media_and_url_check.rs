@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use hermes_security::SsrfPolicy;
 use hermes_security::ssrf::sanitize_url_for_error;
+use serde_json::Value;
 use thiserror::Error;
 
 /// Content-free note appended when an inbound attachment cannot be retrieved.
@@ -1586,6 +1587,182 @@ pub const fn decide_after_url_check(
     }
 }
 
+/// Default maximum message length for an unusable relay descriptor.
+const DEFAULT_RELAY_MAX_MESSAGE_LENGTH: usize = 4096;
+
+/// Degraded relay capability descriptor parsed defensively from a hello frame.
+///
+/// Every field falls back to a neutral default when the frame is malformed or
+/// names a wrong type, so one unreadable handshake frame can never panic or
+/// abort the relay before the handshake completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegradedRelayDescriptor {
+    /// Declared contract version; `1` when absent or not a positive `u32`.
+    pub contract_version: u32,
+    /// Platform the frame describes; empty when unnamed or wrong-typed.
+    pub platform: String,
+    /// Human-readable relay label; empty when absent or wrong-typed.
+    pub label: String,
+    /// Maximum message length; `4096` when absent, `<= 0`, or overflowing.
+    pub max_message_length: usize,
+    /// Whether draft streaming is supported.
+    pub supports_draft_streaming: bool,
+    /// Whether message editing is supported.
+    pub supports_edit: bool,
+    /// Whether threads are supported.
+    pub supports_threads: bool,
+    /// Markdown dialect name; `plain` when absent or wrong-typed.
+    pub markdown_dialect: String,
+    /// Length unit name; `chars` when absent or wrong-typed.
+    pub len_unit: String,
+    /// Non-empty operation names kept from a string array; else empty.
+    pub supported_ops: Vec<String>,
+}
+
+impl Default for DegradedRelayDescriptor {
+    fn default() -> Self {
+        Self {
+            contract_version: 1,
+            platform: String::new(),
+            label: String::new(),
+            max_message_length: DEFAULT_RELAY_MAX_MESSAGE_LENGTH,
+            supports_draft_streaming: false,
+            supports_edit: false,
+            supports_threads: false,
+            markdown_dialect: "plain".to_owned(),
+            len_unit: "chars".to_owned(),
+            supported_ops: Vec::new(),
+        }
+    }
+}
+
+/// A positive `u32` integer field; other values default to `1`.
+fn descriptor_u32(value: Option<&Value>) -> u32 {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| *number > 0)
+        .unwrap_or(1)
+}
+
+/// A `usize` field that defaults when absent, `<= 0`, or overflowing.
+fn descriptor_max_message_length(value: Option<&Value>) -> usize {
+    let Some(Value::Number(number)) = value else {
+        return DEFAULT_RELAY_MAX_MESSAGE_LENGTH;
+    };
+    if let Some(length) = number
+        .as_u64()
+        .and_then(|number| usize::try_from(number).ok())
+        .filter(|length| *length > 0)
+    {
+        return length;
+    }
+    if number.as_i64().is_some() {
+        return DEFAULT_RELAY_MAX_MESSAGE_LENGTH;
+    }
+    number
+        .as_f64()
+        .filter(|number| {
+            number.is_finite()
+                && *number >= 1.0
+                && number.fract().abs() <= f64::EPSILON
+                && *number <= 1_000_000_000.0
+        })
+        .and_then(|number| format!("{number:.0}").parse::<usize>().ok())
+        .filter(|length| *length > 0)
+        .unwrap_or(DEFAULT_RELAY_MAX_MESSAGE_LENGTH)
+}
+
+/// A string field; any non-string value defaults to empty.
+fn descriptor_string_field(value: Option<&Value>) -> String {
+    value.and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// A boolean field; any non-boolean value defaults to `false`.
+fn descriptor_bool_field(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Non-empty string entries of a `supported_ops` array; else empty.
+fn descriptor_supported_ops(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .filter(|op| !op.is_empty())
+        .collect()
+}
+
+/// Parse one relay capability descriptor without ever panicking or erroring.
+///
+/// Malformed JSON, `null`, `[]`, `3`, `true` in integer fields (a `bool` is
+/// not an integer), `<= 0` or overflowing `1e309` floats in
+/// `max_message_length`, wrong-typed strings and booleans, and malformed
+/// `supported_ops` all degrade to defaults instead of failing the handshake.
+#[must_use]
+pub fn parse_relay_capability_descriptor(raw_json: &str) -> DegradedRelayDescriptor {
+    let Ok(value) = serde_json::from_str::<Value>(raw_json) else {
+        return DegradedRelayDescriptor::default();
+    };
+    let Some(object) = value.as_object() else {
+        return DegradedRelayDescriptor::default();
+    };
+    DegradedRelayDescriptor {
+        contract_version: descriptor_u32(object.get("contract_version")),
+        platform: descriptor_string_field(object.get("platform")),
+        label: descriptor_string_field(object.get("label")),
+        max_message_length: descriptor_max_message_length(object.get("max_message_length")),
+        supports_draft_streaming: descriptor_bool_field(object.get("supports_draft_streaming")),
+        supports_edit: descriptor_bool_field(object.get("supports_edit")),
+        supports_threads: descriptor_bool_field(object.get("supports_threads")),
+        markdown_dialect: object
+            .get("markdown_dialect")
+            .and_then(Value::as_str)
+            .unwrap_or("plain")
+            .to_owned(),
+        len_unit: object
+            .get("len_unit")
+            .and_then(Value::as_str)
+            .unwrap_or("chars")
+            .to_owned(),
+        supported_ops: descriptor_supported_ops(object.get("supported_ops")),
+    }
+}
+
+/// What to do with one relay frame that could not be read as a descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayMalformedFrameDecision {
+    /// Close the connection before the handshake completes: buffered inbound
+    /// messages for an undescribed platform must not drain onto the
+    /// connection, be refused `permission_denied`, and be acked away.
+    AbortPreHandshake,
+    /// Drop the frame and keep the connection: every expected platform has
+    /// already negotiated.
+    DropAndContinue,
+}
+
+/// Decide whether an unreadable relay frame aborts the pre-handshake dial.
+///
+/// Any expected platform that is not yet in `described_platforms` forces
+/// [`RelayMalformedFrameDecision::AbortPreHandshake`]; once every expected
+/// platform has negotiated, the frame is dropped and the connection continues.
+#[must_use]
+pub fn decide_relay_unusable_frame(
+    expected_platforms: &[&str],
+    described_platforms: &[&str],
+) -> RelayMalformedFrameDecision {
+    if expected_platforms
+        .iter()
+        .any(|expected| !described_platforms.contains(expected))
+    {
+        RelayMalformedFrameDecision::AbortPreHandshake
+    } else {
+        RelayMalformedFrameDecision::DropAndContinue
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::pedantic)]
 mod tests {
@@ -2834,6 +3011,141 @@ mod tests {
                 unresolved,
             )
             .await
+        );
+    }
+
+    #[test]
+    fn degraded_descriptors_never_panic_on_malformed_frames() {
+        let default = DegradedRelayDescriptor::default();
+        for raw in ["", "{oops", "null", "[]", "3", "\"text\"", "true"] {
+            assert_eq!(parse_relay_capability_descriptor(raw), default, "{raw}");
+        }
+
+        // A `bool` is not an integer and wrong-typed strings degrade.
+        let wrong_types = parse_relay_capability_descriptor(
+            r#"{"contract_version": true, "max_message_length": true, "platform": 7, "label": [], "supports_edit": "yes", "markdown_dialect": 3, "len_unit": false}"#,
+        );
+        assert_eq!(wrong_types.contract_version, 1);
+        assert_eq!(wrong_types.max_message_length, 4096);
+        assert_eq!(wrong_types.platform, "");
+        assert_eq!(wrong_types.label, "");
+        assert!(!wrong_types.supports_edit);
+        assert_eq!(wrong_types.markdown_dialect, "plain");
+        assert_eq!(wrong_types.len_unit, "chars");
+
+        for raw in [
+            r#"{"contract_version": 0}"#,
+            r#"{"contract_version": -1}"#,
+            r#"{"contract_version": 1.5}"#,
+            r#"{"contract_version": 4294967296}"#,
+            r#"{"contract_version": null}"#,
+        ] {
+            assert_eq!(
+                parse_relay_capability_descriptor(raw).contract_version,
+                1,
+                "{raw}"
+            );
+        }
+
+        // `<= 0`, fractional, and overflowing floats default instead of panicking.
+        for raw in [
+            r#"{"max_message_length": 1e309}"#,
+            r#"{"max_message_length": 0}"#,
+            r#"{"max_message_length": -1}"#,
+            r#"{"max_message_length": 0.0}"#,
+            r#"{"max_message_length": 0.5}"#,
+        ] {
+            assert_eq!(
+                parse_relay_capability_descriptor(raw).max_message_length,
+                4096,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse_relay_capability_descriptor(r#"{"max_message_length": 2000.0}"#)
+                .max_message_length,
+            2000
+        );
+
+        // A well-formed descriptor keeps every usable field.
+        let valid = parse_relay_capability_descriptor(
+            r#"{"contract_version": 2, "platform": "discord", "label": "Relay", "max_message_length": 2000, "supports_draft_streaming": true, "supports_edit": true, "supports_threads": false, "markdown_dialect": "discord", "len_unit": "chars", "supported_ops": ["send", "", 7, "edit"]}"#,
+        );
+        assert_eq!(valid.contract_version, 2);
+        assert_eq!(valid.platform, "discord");
+        assert_eq!(valid.label, "Relay");
+        assert_eq!(valid.max_message_length, 2000);
+        assert!(valid.supports_draft_streaming);
+        assert!(valid.supports_edit);
+        assert!(!valid.supports_threads);
+        assert_eq!(valid.markdown_dialect, "discord");
+        assert_eq!(valid.len_unit, "chars");
+        assert_eq!(
+            valid.supported_ops,
+            vec!["send".to_owned(), "edit".to_owned()]
+        );
+
+        // A malformed `supported_ops` value degrades to an empty list.
+        for raw in [
+            r#"{"supported_ops": "send"}"#,
+            r#"{"supported_ops": [3, null]}"#,
+            r#"{"supported_ops": ["", ""]}"#,
+        ] {
+            assert!(
+                parse_relay_capability_descriptor(raw)
+                    .supported_ops
+                    .is_empty(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_platform_frames_abort_before_and_continue_after_negotiation() {
+        // Before any platform negotiated: an unreadable frame aborts.
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord", "slack"], &[]),
+            RelayMalformedFrameDecision::AbortPreHandshake
+        );
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord"], &["discord"]),
+            RelayMalformedFrameDecision::DropAndContinue
+        );
+
+        // Multi-platform negotiation: one described platform is not enough
+        // while another expected platform is still unnamed.
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord", "slack"], &["discord"]),
+            RelayMalformedFrameDecision::AbortPreHandshake
+        );
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord", "slack"], &["slack", "discord"]),
+            RelayMalformedFrameDecision::DropAndContinue
+        );
+        assert_eq!(
+            decide_relay_unusable_frame(&[], &["discord"]),
+            RelayMalformedFrameDecision::DropAndContinue
+        );
+    }
+
+    #[test]
+    fn pre_handshake_unreadable_frame_aborts_the_dial() {
+        // An unreadable hello degrades to an unnamed platform, which no
+        // expected platform can match, so the dial aborts pre-handshake.
+        let unreadable = parse_relay_capability_descriptor("{oops");
+        assert_eq!(unreadable.platform, "");
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord"], &[unreadable.platform.as_str()]),
+            RelayMalformedFrameDecision::AbortPreHandshake
+        );
+
+        // Once the relay hello'd the expected platform the same dropped frame
+        // only costs the frame itself.
+        let hello = parse_relay_capability_descriptor(r#"{"platform": "discord"}"#);
+        assert_eq!(hello.platform, "discord");
+        assert_eq!(
+            decide_relay_unusable_frame(&["discord"], &[hello.platform.as_str()]),
+            RelayMalformedFrameDecision::DropAndContinue
         );
     }
 }

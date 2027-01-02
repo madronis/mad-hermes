@@ -2715,9 +2715,8 @@ fn dispatch_ws_rpc_read_sessions(
         // replay state is keyed by the id the caller holds.
         "session.events.since" => {
             let requested = required_session(object)?;
-            let (session_id, _) =
-                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
-            session_events_since(state, &session_id, object)
+            let _ = crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_events_since(state, &requested, object)
         }
         "session.events.stats" => {
             let requested = required_session(object)?;

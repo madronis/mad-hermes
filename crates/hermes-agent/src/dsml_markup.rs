@@ -450,9 +450,7 @@ impl StreamingDsmlScrubber {
             } else if tag.closing {
                 self.after_tag = true;
             } else if tag.kind != TagKind::Wrapper {
-                let attrs_end = tag.attrs_end.saturating_sub(start);
-                let attrs_start = tag.attrs_start.saturating_sub(start);
-                if has_name_attribute(&raw[attrs_start..attrs_end]) {
+                if has_name_attribute(&raw[tag.attrs_start..tag.attrs_end]) {
                     self.inside = Some(tag.kind);
                 } else {
                     self.show(&mut output, raw);

@@ -4640,9 +4640,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut secrets = SecretScope::in_memory();
-        secrets
-            .set(SECRET_XAI_API_KEY, "aaaaaaaaaa")
-            .unwrap();
+        secrets.set(SECRET_XAI_API_KEY, "aaaaaaaaaa").unwrap();
         secrets
             .set(SECRET_XAI_BASE_URL, format!("http://{addr}"))
             .unwrap();
@@ -4667,10 +4665,7 @@ mod tests {
         {
             let record = recorded.lock().unwrap();
             assert_eq!(record.uri, "/responses");
-            assert_eq!(
-                record.authorization.as_deref(),
-                Some("Bearer aaaaaaaaaa")
-            );
+            assert_eq!(record.authorization.as_deref(), Some("Bearer aaaaaaaaaa"));
             let sent: Value = serde_json::from_str(&record.body).unwrap();
             assert_eq!(sent["model"], DEFAULT_XAI_SEARCH_MODEL);
             assert_eq!(sent["tools"][0]["type"], "web_search");
@@ -4693,9 +4688,7 @@ mod tests {
         }
 
         let mut env_secrets = SecretScope::in_memory();
-        env_secrets
-            .set(SECRET_XAI_API_KEY, "aaaaaaaaaa")
-            .unwrap();
+        env_secrets.set(SECRET_XAI_API_KEY, "aaaaaaaaaa").unwrap();
         env_secrets
             .set(SECRET_XAI_BASE_URL, format!("http://{addr}"))
             .unwrap();

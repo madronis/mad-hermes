@@ -11300,6 +11300,21 @@ impl AIAgent {
         {
             return false;
         }
+        // A local single-GPU chat route waits for the tool batch to end before
+        // spending that same GPU on a speculative summary pass. Session
+        // summaries inherit the chat route when they configure none.
+        if matches!(origin, PrepareOrigin::PostTool)
+            && crate::prepared_compaction::should_defer_mid_turn_prepared_pass(
+                "tool-batch",
+                &self.config.config.provider,
+                self.config.config.base_url.as_deref().unwrap_or(""),
+                "",
+                "",
+                "",
+            )
+        {
+            return false;
+        }
         let Ok(compressor) = ContextCompressor::new(compression.clone())
             .with_hard_ceiling(Some(PREPARED_WAIT_TIMEOUT))
         else {
@@ -25802,6 +25817,7 @@ mod tests {
         let config = HermesConfig {
             reasoning_effort: Some("persistent".to_owned()),
             fallbacks: vec![FallbackProviderConfig {
+                provider: "openrouter".to_owned(),
                 model: Some("backup-model".to_owned()),
                 ..FallbackProviderConfig::default()
             }],

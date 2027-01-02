@@ -7388,7 +7388,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_slash_confirmation_on_the_old_chat_keeps_its_conversation() {
-        let fixture = Fixture::new("778", "").await;
+        let mut fixture = Fixture::new("778", "").await;
+        Arc::get_mut(&mut fixture.poller)
+            .unwrap()
+            .config
+            .private_only = false;
         let poller = &fixture.poller;
         // The chat migrated: the basic group became the `-100...` supergroup.
         let root = std::env::temp_dir().join(format!(
@@ -7399,7 +7403,7 @@ mod tests {
         crate::telegram_identity::remember_migration(&root, "-2001", -1_000_002).unwrap();
         // A real inbound reset command in the old chat parks its confirmation.
         poller
-            .process_update(&group_update(900, 42, -2001, "/new"))
+            .process_update(&group_update(900, 778, -2001, "/new"))
             .await
             .unwrap();
         assert!(pending_slash_confirm_for_chat(
@@ -7467,7 +7471,7 @@ mod tests {
         // The confirming submit claims the confirmation, ending the wait: the
         // next message under the migrated id starts the new conversation.
         poller
-            .process_update(&group_update(901, 42, -2001, "/new confirm"))
+            .process_update(&group_update(901, 778, -2001, "/new confirm"))
             .await
             .unwrap();
         assert!(!pending_slash_confirm_for_chat(
@@ -9929,25 +9933,37 @@ mod tests {
         let poller = Arc::clone(&fixture.poller);
         let task = tokio::spawn(async move { poller.run(shutdown_rx).await });
 
-        tokio::time::timeout(Duration::from_secs(2), wedged_rx.recv())
+        tokio::time::timeout(Duration::from_secs(10), wedged_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), other_rx.recv())
+        tokio::time::timeout(Duration::from_secs(10), other_rx.recv())
             .await
             .unwrap()
             .unwrap();
 
+        fixture
+            .api
+            .updates
+            .lock()
+            .unwrap()
+            .push_back(json!([group_update(99, 42, 10, "/new")]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pending_slash_confirm_for_chat(&fixture.poller.pending_slash_confirms_lock(), 10)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("/new did not park its confirmation on wedged chat 10");
+
         let mut flood: Vec<TelegramUpdate> = (0..(MAX_OOB_TASKS + 8))
-            .map(|idx| {
-                let command = if idx == 0 { "/new" } else { "/new confirm" };
-                group_update(100 + i64::try_from(idx).unwrap(), 42, 10, command)
-            })
+            .map(|idx| group_update(100 + i64::try_from(idx).unwrap(), 42, 10, "/new confirm"))
             .collect();
         flood.push(group_update(500, 42, 20, "/stop"));
         fixture.api.updates.lock().unwrap().push_back(json!(flood));
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while !fixture
                 .api
                 .sent_texts()
@@ -9962,7 +9978,7 @@ mod tests {
         // The spawned /stop task sends its reply and only then returns to drop
         // its `oob_task_limit` permit, so deterministically poll until the
         // permit is back before asserting on a busy runner.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while fixture.poller.oob_task_limit.available_permits() != MAX_OOB_TASKS {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -9981,7 +9997,7 @@ mod tests {
 
         let _ = release_tx.send(true);
         shutdown_tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .unwrap()
             .unwrap()

@@ -165,7 +165,14 @@ where
     }
     let rough_out = measure(compressed)?;
     let answer_tokens = measure(&anchors)?;
-    if rough_out < rough_in && rough_out.saturating_add(answer_tokens) > rough_in {
+    if rough_out < rough_in
+        && !crate::compaction::cut_plan::restored_reply_preserves_shrink(
+            rough_in,
+            rough_out,
+            answer_tokens,
+            0,
+        )
+    {
         return Ok(None);
     }
     insert_missing_reply_slice(compressed, index, &anchors);

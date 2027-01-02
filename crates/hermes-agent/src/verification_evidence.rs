@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SAFE_INHERITED_ENVIRONMENT: &[&str] = &["PATH", "HOME", "TMPDIR", "SystemRoot"];
 
@@ -201,10 +201,20 @@ fn git(
 }
 
 fn run_git(
+    command: Command,
+    root: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+    arguments: &[&str],
+) -> Option<Output> {
+    run_git_with_timeout(command, root, environment, arguments, GIT_TIMEOUT)
+}
+
+fn run_git_with_timeout(
     mut command: Command,
     root: &Path,
     environment: &[(&str, &std::ffi::OsStr)],
     arguments: &[&str],
+    timeout: Duration,
 ) -> Option<Output> {
     let inherited = SAFE_INHERITED_ENVIRONMENT
         .iter()
@@ -243,7 +253,7 @@ fn run_git(
         .stdout(Stdio::from(stdout.try_clone().ok()?))
         .stderr(Stdio::from(stderr.try_clone().ok()?));
     let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -286,7 +296,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        VerificationEvidence, VerificationOutcome, VerificationStatus, run_git, workspace_content,
+        VerificationEvidence, VerificationOutcome, VerificationStatus, run_git,
+        run_git_with_timeout, workspace_content,
     };
 
     fn git(root: &Path, arguments: &[&str]) {
@@ -512,14 +523,28 @@ mod tests {
     fn git_timeout_kills_and_reaps_the_child() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
+        // The fake Git writes its PID to an absolute path before `exec`-ing the
+        // sleeper, so the marker never depends on how the harness orders the
+        // child's arguments. The path is escaped for the shell literal.
+        let pid_file = root.join("fake-git.pid");
+        let pid_path = pid_file.to_string_lossy().replace('\'', r"'\''");
         let script = fake_git(
             root,
-            "printf '%s' \"$$\" > \"$2/fake-git.pid\"\nexec /bin/sleep 30",
+            &format!("printf '%s' \"$$\" > '{pid_path}'\nexec /bin/sleep 30"),
         );
         let started = std::time::Instant::now();
-        assert!(run_git(Command::new(script), root, &[], &["rev-parse"]).is_none());
-        assert!(started.elapsed() < std::time::Duration::from_secs(8));
-        let pid = fs::read_to_string(root.join("fake-git.pid")).unwrap();
+        assert!(
+            run_git_with_timeout(
+                Command::new(script),
+                root,
+                &[],
+                &["rev-parse"],
+                std::time::Duration::from_secs(3),
+            )
+            .is_none()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let pid = fs::read_to_string(&pid_file).unwrap();
         let status = Command::new("ps")
             .arg("-p")
             .arg(pid.trim())

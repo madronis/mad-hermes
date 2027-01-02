@@ -418,6 +418,256 @@ pub fn photon_dm_session_is_shared(chat_type: &str, space_id: &str) -> bool {
     chat_type == "dm" && space_id.contains(";+;")
 }
 
+/// Result of one Photon presence probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotonProbeVerdict {
+    /// The presence endpoint answered successfully.
+    Alive,
+    /// The process is timed out or explicitly reports a hung runtime.
+    Hung,
+    /// The probe did not establish whether the runtime is healthy.
+    Inconclusive,
+}
+
+/// Classify a Photon presence probe response.
+///
+/// A timeout is always [`PhotonProbeVerdict::Hung`]. A successful status is
+/// [`PhotonProbeVerdict::Alive`]. A `503` is [`PhotonProbeVerdict::Hung`] only
+/// when its body is a JSON object whose `outcome` is exactly `hung`; every
+/// other response is [`PhotonProbeVerdict::Inconclusive`].
+#[must_use]
+pub fn classify_photon_probe_response(
+    status_code: Option<u16>,
+    body: Option<&[u8]>,
+    timed_out: bool,
+) -> PhotonProbeVerdict {
+    if timed_out {
+        return PhotonProbeVerdict::Hung;
+    }
+    match status_code {
+        Some(200) => PhotonProbeVerdict::Alive,
+        Some(503) => {
+            let reports_hung = body
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+                .is_some_and(|value| {
+                    value.as_object().is_some_and(|object| {
+                        object.get("outcome").and_then(serde_json::Value::as_str) == Some("hung")
+                    })
+                });
+            if reports_hung {
+                PhotonProbeVerdict::Hung
+            } else {
+                PhotonProbeVerdict::Inconclusive
+            }
+        }
+        _ => PhotonProbeVerdict::Inconclusive,
+    }
+}
+
+/// Watchdog action requested for one Photon probe verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotonWatchdogAction {
+    /// Record probe activity and optionally restore the late-ready runtime record.
+    NoteActivity {
+        /// Whether the runtime record should be restored after this probe.
+        restore_runtime_record: bool,
+    },
+    /// Start the Photon sidecar again.
+    RespawnSidecar,
+    /// Do not respawn or count failures while teardown or a fatal error is armed.
+    StandDown,
+    /// Count a hung verdict that has not reached the respawn threshold.
+    CountHung {
+        /// Consecutive hung probe failures after this verdict.
+        failures: u32,
+    },
+    /// Keep the current state unchanged.
+    NoOp,
+}
+
+/// Runtime liveness read by a Photon watchdog.
+///
+/// The public fields retain the runtime contract used by callers while the
+/// watchdog state keeps the recovery flags in a separate group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhotonWatchdogRuntime {
+    /// Whether the Photon adapter task is running.
+    pub running: bool,
+    /// Whether inbound message processing is running.
+    pub inbound_running: bool,
+    /// Whether the Photon sidecar process is still alive.
+    pub process_alive: bool,
+    /// Consecutive hung presence probes.
+    pub probe_failures: u32,
+    /// Number of hung probes required before a respawn is requested.
+    pub probe_max_failures: u32,
+    recovery: PhotonWatchdogRecovery,
+}
+
+impl PhotonWatchdogRuntime {
+    const fn new() -> Self {
+        Self {
+            running: false,
+            inbound_running: false,
+            process_alive: false,
+            probe_failures: 0,
+            probe_max_failures: 3,
+            recovery: PhotonWatchdogRecovery::new(),
+        }
+    }
+}
+
+impl Default for PhotonWatchdogRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Recovery flags owned by a Photon watchdog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhotonWatchdogRecovery {
+    /// Whether a fatal reconnect or teardown path is armed.
+    pub has_fatal_error: bool,
+    /// Whether a previous respawn attempt failed and must be retried.
+    pub respawn_pending: bool,
+    /// Whether a late-ready runtime record still needs restoring.
+    pub runtime_record_pending: bool,
+}
+
+impl PhotonWatchdogRecovery {
+    const fn new() -> Self {
+        Self {
+            has_fatal_error: false,
+            respawn_pending: false,
+            runtime_record_pending: false,
+        }
+    }
+}
+
+/// State machine for one Photon presence watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhotonWatchdogState {
+    runtime: PhotonWatchdogRuntime,
+}
+
+impl PhotonWatchdogState {
+    /// Construct an idle watchdog with a default three-probe threshold.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            runtime: PhotonWatchdogRuntime::new(),
+        }
+    }
+
+    /// Construct an idle watchdog with an explicit probe threshold.
+    #[must_use]
+    pub const fn with_probe_max_failures(probe_max_failures: u32) -> Self {
+        let mut state = Self::new();
+        state.runtime.probe_max_failures = probe_max_failures;
+        state
+    }
+
+    /// Consecutive hung probes currently recorded.
+    #[must_use]
+    pub const fn probe_failures(&self) -> u32 {
+        self.runtime.probe_failures
+    }
+
+    /// A readiness timeout arms a late-ready runtime record while the process
+    /// remains alive.
+    pub fn on_readiness_timeout(&mut self) {
+        if self.runtime.process_alive {
+            self.runtime.recovery.runtime_record_pending = true;
+        }
+    }
+
+    /// Teardown or disconnect clears every pending recovery latch.
+    pub fn on_teardown_or_disconnect(&mut self) {
+        self.runtime.recovery.respawn_pending = false;
+        self.runtime.recovery.runtime_record_pending = false;
+    }
+
+    /// A failed respawn start stays latched until a later attempt succeeds.
+    pub fn on_respawn_start_failed(&mut self) {
+        self.runtime.recovery.respawn_pending = true;
+    }
+
+    /// Advance the watchdog with one probe verdict.
+    pub fn step_probe(&mut self, verdict: PhotonProbeVerdict) -> PhotonWatchdogAction {
+        if verdict == PhotonProbeVerdict::Alive {
+            self.runtime.probe_failures = 0;
+            self.runtime.recovery.respawn_pending = false;
+            let restore_runtime_record = self.runtime.recovery.runtime_record_pending
+                && self.runtime.running
+                && self.runtime.inbound_running
+                && self.runtime.process_alive;
+            if restore_runtime_record {
+                self.runtime.recovery.runtime_record_pending = false;
+            }
+            return PhotonWatchdogAction::NoteActivity {
+                restore_runtime_record,
+            };
+        }
+
+        if self.runtime.recovery.respawn_pending {
+            return if self.runtime.running
+                && self.runtime.inbound_running
+                && !self.runtime.recovery.has_fatal_error
+            {
+                PhotonWatchdogAction::RespawnSidecar
+            } else {
+                PhotonWatchdogAction::StandDown
+            };
+        }
+
+        if verdict == PhotonProbeVerdict::Hung && !self.runtime.recovery.has_fatal_error {
+            self.runtime.probe_failures = self.runtime.probe_failures.saturating_add(1);
+            if self.runtime.probe_failures >= self.runtime.probe_max_failures {
+                return PhotonWatchdogAction::RespawnSidecar;
+            }
+            return PhotonWatchdogAction::CountHung {
+                failures: self.runtime.probe_failures,
+            };
+        }
+
+        PhotonWatchdogAction::NoOp
+    }
+}
+
+impl Default for PhotonWatchdogState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for PhotonWatchdogState {
+    type Target = PhotonWatchdogRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl std::ops::DerefMut for PhotonWatchdogState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.runtime
+    }
+}
+
+impl std::ops::Deref for PhotonWatchdogRuntime {
+    type Target = PhotonWatchdogRecovery;
+
+    fn deref(&self) -> &Self::Target {
+        &self.recovery
+    }
+}
+
+impl std::ops::DerefMut for PhotonWatchdogRuntime {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.recovery
+    }
+}
+
 /// Whether a Mattermost post should continue to normal agent dispatch.
 ///
 /// Ordinary empty-type posts keep their existing behavior. Of typed posts, only
@@ -698,5 +948,148 @@ mod tests {
         }
         assert!(!mattermost_post_dispatches("", "hello", false, true, false));
         assert!(!mattermost_post_dispatches("", "hello", false, false, true));
+    }
+
+    #[test]
+    fn photon_probe_distinguishes_alive_hung_and_inconclusive_responses() {
+        assert_eq!(
+            classify_photon_probe_response(Some(200), None, false),
+            PhotonProbeVerdict::Alive
+        );
+        assert_eq!(
+            classify_photon_probe_response(Some(200), Some(br#"{"outcome":"hung"}"#), false),
+            PhotonProbeVerdict::Alive
+        );
+        assert_eq!(
+            classify_photon_probe_response(Some(503), Some(br#"{"outcome":"hung"}"#), false),
+            PhotonProbeVerdict::Hung
+        );
+        for body in [
+            br#"{"outcome":"inconclusive"}"#.as_slice(),
+            br#"{"outcome":1}"#.as_slice(),
+            br#"["hung"]"#.as_slice(),
+            br#"{"outcome":"hung""#.as_slice(),
+            b"".as_slice(),
+        ] {
+            assert_eq!(
+                classify_photon_probe_response(Some(503), Some(body), false),
+                PhotonProbeVerdict::Inconclusive,
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            classify_photon_probe_response(Some(503), None, false),
+            PhotonProbeVerdict::Inconclusive
+        );
+        assert_eq!(
+            classify_photon_probe_response(None, None, false),
+            PhotonProbeVerdict::Inconclusive
+        );
+        assert_eq!(
+            classify_photon_probe_response(Some(200), None, true),
+            PhotonProbeVerdict::Hung
+        );
+    }
+
+    #[test]
+    fn photon_failed_respawn_retries_on_inconclusive_but_never_counts_hung() {
+        let mut state = PhotonWatchdogState::with_probe_max_failures(2);
+        state.running = true;
+        state.inbound_running = true;
+        state.process_alive = true;
+        state.on_respawn_start_failed();
+        assert!(state.respawn_pending);
+
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Inconclusive),
+            PhotonWatchdogAction::RespawnSidecar
+        );
+        assert!(state.respawn_pending);
+        assert_eq!(state.probe_failures, 0);
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Hung),
+            PhotonWatchdogAction::RespawnSidecar
+        );
+        assert!(state.respawn_pending);
+        assert_eq!(state.probe_failures, 0);
+
+        state.has_fatal_error = true;
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Hung),
+            PhotonWatchdogAction::StandDown
+        );
+        assert!(state.respawn_pending);
+        assert_eq!(state.probe_failures, 0);
+
+        state.on_teardown_or_disconnect();
+        assert!(!state.respawn_pending);
+        assert!(!state.runtime_record_pending);
+    }
+
+    #[test]
+    fn photon_late_ready_record_restores_only_while_every_runtime_part_is_live() {
+        let mut state = PhotonWatchdogState::with_probe_max_failures(2);
+        state.running = true;
+        state.inbound_running = true;
+        state.process_alive = true;
+        state.on_readiness_timeout();
+        assert!(state.runtime_record_pending);
+
+        state.inbound_running = false;
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Alive),
+            PhotonWatchdogAction::NoteActivity {
+                restore_runtime_record: false
+            }
+        );
+        assert!(state.runtime_record_pending);
+
+        state.inbound_running = true;
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Alive),
+            PhotonWatchdogAction::NoteActivity {
+                restore_runtime_record: true
+            }
+        );
+        assert!(!state.runtime_record_pending);
+
+        state.process_alive = false;
+        state.on_readiness_timeout();
+        assert!(!state.runtime_record_pending);
+
+        state.process_alive = true;
+        state.running = false;
+        state.on_readiness_timeout();
+        assert!(state.runtime_record_pending);
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Alive),
+            PhotonWatchdogAction::NoteActivity {
+                restore_runtime_record: false
+            }
+        );
+        assert!(state.runtime_record_pending);
+    }
+
+    #[test]
+    fn photon_fatal_error_never_respawns_at_the_hung_limit() {
+        let mut state = PhotonWatchdogState::with_probe_max_failures(1);
+        state.running = true;
+        state.inbound_running = true;
+        state.process_alive = true;
+        state.has_fatal_error = true;
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Hung),
+            PhotonWatchdogAction::NoOp
+        );
+        assert_eq!(state.probe_failures, 0);
+
+        state.probe_failures = 1;
+        state.on_respawn_start_failed();
+        assert_eq!(
+            state.step_probe(PhotonProbeVerdict::Hung),
+            PhotonWatchdogAction::StandDown
+        );
+        assert!(state.respawn_pending);
+        assert_eq!(state.probe_failures, 1);
     }
 }

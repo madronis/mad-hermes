@@ -1,6 +1,7 @@
 //! Voice-session state, transcript turns, push-to-talk/wake-word/continuous controls,
 //! and low-latency sentence chunking for streaming TTS playback.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
@@ -794,6 +795,156 @@ pub fn client_direct_enabled(config: Option<&serde_json::Value>) -> bool {
     }
 }
 
+/// Status the voice-live routes answer when a vendor's answer cannot be used.
+const LIVE_VOICE_VENDOR_FAILURE_STATUS: u16 = 502;
+
+/// A live voice vendor's answer that cannot be used as a session object.
+///
+/// The vendor is at fault, never the caller whose request was well formed, so
+/// a route answers it as a bad gateway instead of blaming the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVoiceVendorFailure {
+    /// Vendor whose answer was unusable, as the engine names it.
+    pub vendor: String,
+    /// Status the route answers with, always `502`.
+    pub status_code: u16,
+    /// What was wrong with the answer.
+    pub detail: String,
+}
+
+/// Decode the JSON object a live voice vendor answered with HTTP 2xx.
+///
+/// `body_read` is the answer's body, or the reason it could not be read: a
+/// socket that dropped, a timeout, or a body cut short before its declared
+/// length. A body that cannot be read, is not UTF-8, is not JSON, or is JSON
+/// of another kind (`[]`, `null`, a string, a number, a boolean) is the
+/// vendor's failure and never the caller's, so every one of these answers a
+/// [`LiveVoiceVendorFailure`] to be sent as `502`. A decode error left to
+/// escape would be read as a malformed request, and an answer of an
+/// unexpected shape read later as a session object would fail the request.
+pub fn decode_live_voice_vendor_json_object(
+    vendor: &str,
+    body_read: Result<&[u8], &str>,
+) -> Result<serde_json::Map<String, serde_json::Value>, LiveVoiceVendorFailure> {
+    let failure = |detail: String| LiveVoiceVendorFailure {
+        vendor: vendor.to_owned(),
+        status_code: LIVE_VOICE_VENDOR_FAILURE_STATUS,
+        detail,
+    };
+    let body = body_read
+        .map_err(|read_error| failure(format!("Could not reach {vendor}: {read_error}")))?;
+    let text = std::str::from_utf8(body).map_err(|error| {
+        failure(format!(
+            "{vendor} sent a response that is not valid UTF-8 ({error})"
+        ))
+    })?;
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        Ok(other) => Err(failure(format!(
+            "{vendor} sent a JSON {} where a JSON object was expected",
+            json_kind_name(&other)
+        ))),
+        Err(error) => Err(failure(format!(
+            "{vendor} sent a response that is not readable JSON ({error})"
+        ))),
+    }
+}
+
+/// The kind of JSON value `value` is, as a reader would name it.
+fn json_kind_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// The id of the live session a vendor's answer opened, when it carries one.
+///
+/// Hang-up tracking reads only a session object's string `id`. An answer whose
+/// `session` is missing or has another shape (a string, `null`, an array, or
+/// an object without a string `id`) has nothing to release, so it answers
+/// `None` instead of failing a request the vendor accepted.
+#[must_use]
+pub fn extract_live_voice_trackable_session_id(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    payload
+        .get("session")?
+        .as_object()?
+        .get("id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The `stt.elevenlabs` switches as the form fields a direct request sends.
+///
+/// Both fields are always sent: ElevenLabs labels noises (`[clicking]`) when
+/// `tag_audio_events` is absent, so leaving it out would tag a click as words.
+#[must_use]
+pub fn elevenlabs_direct_stt_fields(
+    tag_audio_events: bool,
+    diarize: bool,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("tag_audio_events".to_owned(), form_flag(tag_audio_events)),
+        ("diarize".to_owned(), form_flag(diarize)),
+    ])
+}
+
+/// The `stt.xai` switches as the form fields a direct request sends.
+///
+/// `format` (inverse text normalization) needs a language: `/v1/stt` answers
+/// HTTP 400 (`Field 'language' is required when 'format' is true`) when the
+/// flag is sent with auto-detect, so it is left out unless `language` names
+/// one. A switch that is off is left out, as the relay leaves it out.
+#[must_use]
+pub fn xai_direct_stt_fields(
+    format_enabled: bool,
+    diarize_enabled: bool,
+    language: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
+    if diarize_enabled {
+        fields.insert("diarize".to_owned(), "true".to_owned());
+    }
+    let has_language = language.is_some_and(|language| !language.trim().is_empty());
+    if format_enabled && has_language {
+        fields.insert("format".to_owned(), "true".to_owned());
+    }
+    fields
+}
+
+/// Why a client-direct recording must go through the server for `provider`,
+/// or `None` when the client may send it itself.
+///
+/// A direct request has no field for Mistral's vocabulary (`context_bias`),
+/// so sending a recording straight to Mistral would drop the configured
+/// words. With a vocabulary configured the recording goes through the relay,
+/// which sends the field itself.
+#[must_use]
+pub fn client_stt_requires_mistral_bias_relay(
+    provider: &str,
+    mistral_context_bias: &[String],
+) -> Option<&'static str> {
+    (provider.trim().eq_ignore_ascii_case("mistral") && !mistral_context_bias.is_empty())
+        .then_some("mistral context_bias (sent by the server)")
+}
+
+/// A boolean switch as the lowercase string a multipart form field carries.
+fn form_flag(value: bool) -> String {
+    if value {
+        "true".to_owned()
+    } else {
+        "false".to_owned()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1366,5 +1517,211 @@ mod tests {
             let voice = serde_json::json!({ "client_direct": value });
             assert!(!client_direct_enabled(Some(&config_voice(&voice))));
         }
+    }
+
+    fn words(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    fn vendor_failure(vendor: &str, detail: &str) -> LiveVoiceVendorFailure {
+        LiveVoiceVendorFailure {
+            vendor: vendor.to_owned(),
+            status_code: 502,
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn field_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_live_voice_answer_that_is_not_a_json_object_is_a_vendor_failure() {
+        // A body cut short, an empty body, and bytes that are not UTF-8.
+        for (body, said) in [
+            (&b"{bad"[..], "sent a response that is not readable JSON"),
+            (&b""[..], "sent a response that is not readable JSON"),
+            (&b"\xff\xfe"[..], "sent a response that is not valid UTF-8"),
+        ] {
+            let failure = decode_live_voice_vendor_json_object("xAI", Ok(body)).unwrap_err();
+            assert_eq!(failure.status_code, 502, "{body:?}");
+            assert_eq!(failure.vendor, "xAI", "{body:?}");
+            assert!(failure.detail.starts_with("xAI "), "{failure:?}");
+            assert!(failure.detail.contains(said), "{failure:?}");
+        }
+        // Valid JSON of another kind.
+        for (body, kind) in [
+            (&b"[]"[..], "array"),
+            (&b"null"[..], "null"),
+            (&b"\"x\""[..], "string"),
+            (&b"42"[..], "number"),
+            (&b"true"[..], "boolean"),
+        ] {
+            let failure = decode_live_voice_vendor_json_object("GPT-Live", Ok(body)).unwrap_err();
+            assert_eq!(
+                failure,
+                vendor_failure(
+                    "GPT-Live",
+                    &format!("GPT-Live sent a JSON {kind} where a JSON object was expected")
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_voice_answer_that_cannot_be_read_is_a_vendor_failure() {
+        for unreadable in [
+            "IncompleteRead(40 bytes read)",
+            "operation timed out",
+            "connection reset by peer",
+        ] {
+            assert_eq!(
+                decode_live_voice_vendor_json_object("ElevenLabs", Err(unreadable)).unwrap_err(),
+                vendor_failure(
+                    "ElevenLabs",
+                    &format!("Could not reach ElevenLabs: {unreadable}")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_voice_json_object_is_returned_as_read() {
+        let object = decode_live_voice_vendor_json_object(
+            "Gemini Live",
+            Ok(&b"{\"value\": \"s-1\", \"n\": [1, 2]}"[..]),
+        )
+        .unwrap();
+        assert_eq!(
+            object.get("value").and_then(serde_json::Value::as_str),
+            Some("s-1")
+        );
+        assert_eq!(object.get("n"), Some(&serde_json::json!([1, 2])));
+        assert_eq!(object.len(), 2);
+        // Whitespace around the object does not change what it is.
+        let padded =
+            decode_live_voice_vendor_json_object("xAI", Ok(&b" \n{\"ok\": true}\n "[..])).unwrap();
+        assert_eq!(padded.get("ok"), Some(&serde_json::json!(true)));
+        // A second value after the object is not readable JSON.
+        let failure = decode_live_voice_vendor_json_object("xAI", Ok(&b"{} {}"[..])).unwrap_err();
+        assert_eq!(failure.status_code, 502);
+        assert!(failure.detail.contains("not readable JSON"), "{failure:?}");
+    }
+
+    #[test]
+    fn a_trackable_session_id_is_read_only_off_a_session_object() {
+        let opened = serde_json::json!({"session": {"id": " sess-7 ", "expires": 300}});
+        assert_eq!(
+            extract_live_voice_trackable_session_id(opened.as_object().unwrap()).as_deref(),
+            Some("sess-7")
+        );
+        // Nothing is read off a `session` of another shape.
+        for answer in [
+            serde_json::json!({"session": "bad"}),
+            serde_json::json!({"session": null}),
+            serde_json::json!({"session": [{"id": "sess-1"}]}),
+            serde_json::json!({"session": {"id": 7}}),
+            serde_json::json!({"session": {"id": "   "}}),
+            serde_json::json!({"session": {}}),
+            serde_json::json!({"id": "sess-1"}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                extract_live_voice_trackable_session_id(answer.as_object().unwrap()),
+                None,
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_elevenlabs_request_always_sends_both_switches() {
+        assert_eq!(
+            elevenlabs_direct_stt_fields(false, false),
+            field_map(&[("diarize", "false"), ("tag_audio_events", "false")])
+        );
+        assert_eq!(
+            elevenlabs_direct_stt_fields(true, false),
+            field_map(&[("diarize", "false"), ("tag_audio_events", "true")])
+        );
+        assert_eq!(
+            elevenlabs_direct_stt_fields(false, true),
+            field_map(&[("diarize", "true"), ("tag_audio_events", "false")])
+        );
+        assert_eq!(
+            elevenlabs_direct_stt_fields(true, true),
+            field_map(&[("diarize", "true"), ("tag_audio_events", "true")])
+        );
+    }
+
+    #[test]
+    fn a_direct_xai_request_sends_format_only_with_a_language() {
+        assert_eq!(
+            xai_direct_stt_fields(true, false, Some("en")),
+            field_map(&[("format", "true")])
+        );
+        assert_eq!(
+            xai_direct_stt_fields(true, false, Some(" fr ")),
+            field_map(&[("format", "true")])
+        );
+        // Auto-detect: the flag would be refused, so it is left out.
+        assert_eq!(xai_direct_stt_fields(true, false, None), BTreeMap::new());
+        assert_eq!(
+            xai_direct_stt_fields(true, false, Some(" \t ")),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            xai_direct_stt_fields(true, false, Some("")),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            xai_direct_stt_fields(false, false, Some("en")),
+            BTreeMap::new()
+        );
+        // Diarize is sent on its own, and next to a language's format flag.
+        assert_eq!(
+            xai_direct_stt_fields(false, true, None),
+            field_map(&[("diarize", "true")])
+        );
+        assert_eq!(
+            xai_direct_stt_fields(true, true, Some("en")),
+            field_map(&[("diarize", "true"), ("format", "true")])
+        );
+    }
+
+    #[test]
+    fn a_mistral_vocabulary_leaves_the_recording_to_the_server() {
+        let vocabulary = words(&["Connemara"]);
+        let relay = "mistral context_bias (sent by the server)";
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay("mistral", &vocabulary),
+            Some(relay)
+        );
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay(" Mistral ", &vocabulary),
+            Some(relay)
+        );
+        // Without a vocabulary the client sends the recording itself.
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay("mistral", &words(&[])),
+            None
+        );
+        // Another provider's direct request carries its own settings.
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay("openai", &vocabulary),
+            None
+        );
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay("groq", &vocabulary),
+            None
+        );
+        assert_eq!(
+            client_stt_requires_mistral_bias_relay("", &vocabulary),
+            None
+        );
     }
 }

@@ -15,11 +15,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hermes_core::{HermesConfig, HermesHome, SessionMetadata};
+use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
+use sha2::Sha256;
 
 /// Model-config key saving the route a turn actually ran.
 pub const CONTEXT_ROUTE_MODEL_CONFIG_KEY: &str = "_context_route";
@@ -1194,6 +1196,546 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
+type HmacSha256 = Hmac<Sha256>;
+
+/// JSON field carrying the redacted fallback-provider key token.
+pub const FALLBACK_KEY_ID_FIELD: &str = "_fallback_key_id";
+
+/// Length of one redacted credential preview (`abcd...wxyz`).
+const CREDENTIAL_PREVIEW_LEN: usize = 11;
+
+/// Masked preview used for credentials too short to split.
+const SHORT_CREDENTIAL_PREVIEW: &str = "****...****";
+
+/// HMAC-SHA256 row token binding a stored key to one route row.
+///
+/// The token is the first 24 lowercase hex characters of
+/// `HMAC-SHA256(secret, "{route_name}\0{index}\0{raw_identity}")`, so it is
+/// stable across GET/PUT round-trips yet bound to the route, the row
+/// position, and the exact stored identity.
+#[must_use]
+pub fn compute_fallback_key_token(
+    secret: &[u8; 32],
+    route_name: &str,
+    index: usize,
+    raw_identity: &str,
+) -> String {
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        return String::new();
+    };
+    mac.update(format!("{route_name}\0{index}\0{raw_identity}").as_bytes());
+    let encoded = hex::encode(mac.finalize().into_bytes());
+    encoded.get(..24).unwrap_or_default().to_owned()
+}
+
+/// Constant-time equality for two same-length ASCII token strings.
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+/// Deterministic masked preview of one credential, or `None` when empty.
+///
+/// Long credentials keep only their first and last four characters around a
+/// literal `...`; shorter ones collapse to `****...****`. The full secret is
+/// never exposed.
+#[must_use]
+pub fn redact_credential_preview(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > 8 {
+        let head: String = trimmed.chars().take(4).collect();
+        let tail: String = trimmed.chars().skip(char_count - 4).collect();
+        Some(format!("{head}...{tail}"))
+    } else {
+        Some(SHORT_CREDENTIAL_PREVIEW.to_owned())
+    }
+}
+
+/// Whether a value is one of the masked previews this module produces.
+#[must_use]
+pub fn is_redacted_credential_preview(val: &str) -> bool {
+    let trimmed = val.trim();
+    let separator = trimmed
+        .char_indices()
+        .nth(4)
+        .zip(trimmed.char_indices().nth(7))
+        .and_then(|((start, _), (end, _))| trimmed.get(start..end));
+    trimmed == SHORT_CREDENTIAL_PREVIEW
+        || (trimmed.chars().count() == CREDENTIAL_PREVIEW_LEN && separator == Some("..."))
+}
+
+/// The non-empty trimmed `api_key` string of one fallback row, if any.
+fn fallback_row_api_key(row: &Value) -> Option<&str> {
+    row.get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+/// Whether one fallback row is a valid single provider mapping.
+fn fallback_entry_is_valid_mapping(row: &Value) -> bool {
+    let provider = row
+        .get("provider")
+        .and_then(Value::as_str)
+        .map_or_default(str::trim);
+    let model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .map_or_default(str::trim);
+    !provider.is_empty() && !model.is_empty()
+}
+
+/// The normalized `(provider, base_url)` endpoint one fallback row names.
+///
+/// `custom:foo` matches `foo`; `base_url` is trimmed, has trailing `/`
+/// stripped, and both sides are lowercased.
+fn normalized_fallback_endpoint(row: &Value) -> (String, String) {
+    let provider = row
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let provider = provider.strip_prefix("custom:").unwrap_or(provider);
+    let base_url = row
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/');
+    (
+        provider.trim().to_ascii_lowercase(),
+        base_url.to_ascii_lowercase(),
+    )
+}
+
+/// The raw fallback row aligned with effective row `index`, if any.
+fn raw_fallback_row_at(raw: Option<&Value>, index: usize) -> Option<&Value> {
+    match raw? {
+        Value::Array(items) => items.get(index),
+        row @ Value::Object(_) => (index == 0).then_some(row),
+        _ => None,
+    }
+}
+
+/// Rows of one stored fallback value, index-aligned for matching.
+fn stored_fallback_rows(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(row @ Value::Object(_)) => vec![row],
+        _ => Vec::new(),
+    }
+}
+
+/// The identity one stored candidate row binds its key token to.
+///
+/// The raw `api_key` wins; without one, a raw row that differs from its
+/// effective row (a `${ENV_VAR}` endpoint template) binds over its canonical
+/// raw JSON so the template stays attached across model edits.
+fn fallback_candidate_identity(raw: Option<&Value>, effective: Option<&Value>) -> Option<String> {
+    if let Some(key) = raw.and_then(fallback_row_api_key) {
+        return Some(key.to_owned());
+    }
+    if let Some(raw) = raw
+        && Some(raw) != effective
+    {
+        return serde_json::to_string(raw)
+            .ok()
+            .filter(|text| !text.is_empty());
+    }
+    effective.and_then(fallback_row_api_key).map(str::to_owned)
+}
+
+/// Redact one fallback row for a GET response.
+fn redact_fallback_row(
+    secret: &[u8; 32],
+    route_name: &str,
+    index: usize,
+    effective_row: &Value,
+    raw_row: Option<&Value>,
+) -> Value {
+    let mut row = effective_row.clone();
+    let Some(object) = row.as_object_mut() else {
+        return row;
+    };
+    object.remove(FALLBACK_KEY_ID_FIELD);
+    let raw_key = raw_row.and_then(fallback_row_api_key);
+    let effective_key = fallback_row_api_key(effective_row);
+    if let Some(key) = raw_key.or(effective_key)
+        && let Some(preview) = redact_credential_preview(key)
+    {
+        object.insert("api_key".to_owned(), Value::String(preview));
+    } else if object
+        .get("api_key")
+        .is_some_and(|value| !value.is_null() && value.as_str().is_none())
+    {
+        // A non-string `api_key` (number, boolean, array, or object) has no
+        // safe preview to keep, so it is masked wholesale: a GET response must
+        // never echo a stored non-string value back.
+        object.insert(
+            "api_key".to_owned(),
+            Value::String(SHORT_CREDENTIAL_PREVIEW.to_owned()),
+        );
+    }
+    let identity = match raw_key {
+        Some(key) => Some(key.to_owned()),
+        None => match raw_row {
+            Some(raw) if Some(raw) != Some(effective_row) => serde_json::to_string(raw).ok(),
+            _ => effective_key.map(str::to_owned),
+        },
+    };
+    if let Some(identity) = identity {
+        object.insert(
+            FALLBACK_KEY_ID_FIELD.to_owned(),
+            Value::String(compute_fallback_key_token(
+                secret, route_name, index, &identity,
+            )),
+        );
+    }
+    row
+}
+
+/// Redact `fallback_providers` for a `/api/delegation/routing` GET response.
+///
+/// Supports both an array of rows and a single-mapping object (a valid single
+/// mapping normalizes to a one-element array; an incomplete mapping stays an
+/// object). Every row loses any client-supplied `_fallback_key_id`, has its
+/// `api_key` replaced by a masked preview of the raw (or effective) key, or by
+/// the short mask when the stored value is not a string, and gains a fresh
+/// `_fallback_key_id` bound to the stored identity.
+#[must_use]
+pub fn redact_route_fallback_providers(
+    secret: &[u8; 32],
+    route_name: &str,
+    effective_fallbacks: &serde_json::Value,
+    raw_fallbacks: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    match effective_fallbacks {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    redact_fallback_row(
+                        secret,
+                        route_name,
+                        index,
+                        row,
+                        raw_fallback_row_at(raw_fallbacks, index),
+                    )
+                })
+                .collect(),
+        ),
+        Value::Object(_) => {
+            let raw_row = raw_fallback_row_at(raw_fallbacks, 0);
+            if fallback_entry_is_valid_mapping(effective_fallbacks) {
+                Value::Array(vec![redact_fallback_row(
+                    secret,
+                    route_name,
+                    0,
+                    effective_fallbacks,
+                    raw_row,
+                )])
+            } else {
+                redact_fallback_row(secret, route_name, 0, effective_fallbacks, raw_row)
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Restore raw stored keys and env refs into one submitted fallback row.
+///
+/// A `_fallback_key_id` row resolves through a constant-time token match
+/// within the same normalized `(provider, base_url)` endpoint. A tokenless
+/// row carrying a redacted preview resolves only against a single distinct
+/// stored key for `(endpoint, preview)`. Rows with no credential pass through
+/// with the token stripped.
+fn restore_fallback_row(
+    secret: &[u8; 32],
+    label: &str,
+    route_name: &str,
+    row: &Map<String, Value>,
+    raw_rows: &[&Value],
+    effective_rows: &[&Value],
+    used: &mut BTreeSet<usize>,
+) -> Result<Value, String> {
+    let mut object = row.clone();
+    let token_value = object.remove(FALLBACK_KEY_ID_FIELD);
+    let has_token = token_value.is_some();
+    let token_str = token_value.and_then(|value| value.as_str().map(str::to_owned));
+    let preview = object
+        .get("api_key")
+        .and_then(Value::as_str)
+        .filter(|key| is_redacted_credential_preview(key))
+        .map(str::to_owned);
+    let endpoint = normalized_fallback_endpoint(&Value::Object(row.clone()));
+    if !has_token {
+        if let Some(preview) = preview.as_deref() {
+            let (index, key) = resolve_tokenless_fallback_preview(
+                label,
+                &endpoint,
+                preview,
+                raw_rows,
+                effective_rows,
+                used,
+            )?;
+            object.insert("api_key".to_owned(), Value::String(key));
+            if let Some(raw) = raw_rows.get(index).copied() {
+                merge_raw_template_fields(&mut object, raw, effective_rows.get(index).copied());
+            }
+            used.insert(index);
+        }
+        return Ok(Value::Object(object));
+    }
+    let Some(token) = token_str.as_deref() else {
+        return Err(format!(
+            "{label}: fallback provider credential does not match the stored route state"
+        ));
+    };
+    let count = raw_rows.len().max(effective_rows.len());
+    for index in 0..count {
+        if used.contains(&index) {
+            continue;
+        }
+        let raw = raw_rows.get(index).copied();
+        let effective = effective_rows.get(index).copied();
+        let endpoint_matches = [raw, effective]
+            .into_iter()
+            .flatten()
+            .any(|candidate| normalized_fallback_endpoint(candidate) == endpoint);
+        if !endpoint_matches {
+            continue;
+        }
+        let Some(identity) = fallback_candidate_identity(raw, effective) else {
+            continue;
+        };
+        if !constant_time_eq(
+            &compute_fallback_key_token(secret, route_name, index, &identity),
+            token,
+        ) {
+            continue;
+        }
+        if let Some(preview) = preview.as_deref() {
+            let key = raw
+                .and_then(fallback_row_api_key)
+                .or_else(|| effective.and_then(fallback_row_api_key));
+            let Some(key) = key else {
+                continue;
+            };
+            if redact_credential_preview(key).as_deref() != Some(preview) {
+                continue;
+            }
+            object.insert("api_key".to_owned(), Value::String(key.to_owned()));
+        }
+        if let Some(raw) = raw {
+            merge_raw_template_fields(&mut object, raw, effective);
+        }
+        used.insert(index);
+        return Ok(Value::Object(object));
+    }
+    Err(format!(
+        "{label}: fallback provider credential does not match the stored route state"
+    ))
+}
+
+/// Re-attach raw `${ENV_VAR}` template fields a client left unchanged.
+///
+/// Fields whose raw and effective values differ (an env-ref template the
+/// effective route resolved) are restored from the raw row only when the
+/// submitted row still carries either the raw or effective value, so a client's
+/// own edits survive while templates stay attached.
+fn merge_raw_template_fields(row: &mut Map<String, Value>, raw: &Value, effective: Option<&Value>) {
+    let Some(raw_object) = raw.as_object() else {
+        return;
+    };
+    let Some(effective_object) = effective.and_then(Value::as_object) else {
+        return;
+    };
+    for (key, raw_value) in raw_object {
+        if key == FALLBACK_KEY_ID_FIELD {
+            continue;
+        }
+        let Some(effective_value) = effective_object.get(key) else {
+            continue;
+        };
+        if effective_value == raw_value {
+            continue;
+        }
+        if row.get(key) == Some(raw_value) || row.get(key) == Some(effective_value) {
+            row.insert(key.clone(), raw_value.clone());
+        }
+    }
+}
+
+/// Restore stored keys and env refs into a `/api/delegation/backends/model_map`
+/// PUT submission, failing closed.
+///
+/// Accepts an array of rows or a single-mapping object. An incomplete mapping
+/// passes through only when it exactly equals `raw_stored` (so `{}`
+/// preserves `{}` only if `raw_stored` was `{}`). An incomplete mapping that
+/// carries a `_fallback_key_id` is restored and accepted only when the result
+/// reproduces the object-shaped `raw_stored` exactly; anything else is `Err`.
+/// Every returned row is stripped of `_fallback_key_id`. A tokenless row with a
+/// redacted preview resolves only when exactly one distinct stored key exists
+/// for the `(endpoint, preview)` pair; zero or multiple matches are `Err` (a
+/// `400` fail-closed refusal). A single restored row equal to an object-shaped
+/// `raw_stored` keeps the stored single-mapping dict shape.
+pub fn restore_route_fallback_providers(
+    secret: &[u8; 32],
+    label: &str,
+    route_name: &str,
+    submitted: &serde_json::Value,
+    raw_stored: Option<&serde_json::Value>,
+    effective_stored: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    if submitted.is_null() {
+        return Ok(None);
+    }
+    let rows: Vec<Value> = match submitted {
+        Value::Array(items) => items.clone(),
+        Value::Object(map) => {
+            if fallback_entry_is_valid_mapping(submitted) {
+                vec![submitted.clone()]
+            } else if Some(submitted) == raw_stored {
+                // An incomplete mapping passes through unchanged only when it
+                // exactly equals the stored raw value, with any client token
+                // stripped before returning.
+                let mut passthrough = submitted.clone();
+                if let Some(object) = passthrough.as_object_mut() {
+                    object.remove(FALLBACK_KEY_ID_FIELD);
+                }
+                return Ok(Some(passthrough));
+            } else {
+                // A GET-rendered single mapping carries its row token and a
+                // masked key. It is accepted only when restoring it reproduces
+                // the stored object exactly; a partial or forged row would
+                // otherwise silently drop stored fields.
+                let restored = if map.contains_key(FALLBACK_KEY_ID_FIELD)
+                    && raw_stored.is_some_and(Value::is_object)
+                {
+                    Some(restore_fallback_row(
+                        secret,
+                        label,
+                        route_name,
+                        map,
+                        &stored_fallback_rows(raw_stored),
+                        &stored_fallback_rows(effective_stored),
+                        &mut BTreeSet::new(),
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(restored) = restored
+                    && Some(&restored) == raw_stored
+                {
+                    return Ok(Some(restored));
+                }
+                return Err(format!(
+                    "{label}: fallback_providers mapping is incomplete and does not match the stored route"
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "{label}: fallback_providers must be an array or a single provider mapping"
+            ));
+        }
+    };
+    let raw_rows = stored_fallback_rows(raw_stored);
+    let effective_rows = stored_fallback_rows(effective_stored);
+    let mut restored = Vec::with_capacity(rows.len());
+    let mut used = BTreeSet::new();
+    for row in &rows {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("{label}: fallback provider entries must be JSON objects"))?;
+        restored.push(restore_fallback_row(
+            secret,
+            label,
+            route_name,
+            object,
+            &raw_rows,
+            &effective_rows,
+            &mut used,
+        )?);
+    }
+    if restored.len() == 1
+        && raw_stored.is_some_and(Value::is_object)
+        && Some(&restored[0]) == raw_stored
+    {
+        Ok(Some(restored.remove(0)))
+    } else {
+        Ok(Some(Value::Array(restored)))
+    }
+}
+
+/// Resolve tokenless rows carrying only a redacted preview against stored keys.
+///
+/// Returns the index and value of the single distinct, unused stored key for
+/// the `(endpoint, preview)` pair, or `Err` when zero (forged, moved, consumed,
+/// or stale) or multiple distinct stored keys match.
+fn resolve_tokenless_fallback_preview(
+    label: &str,
+    endpoint: &(String, String),
+    preview: &str,
+    raw_rows: &[&Value],
+    effective_rows: &[&Value],
+    used: &BTreeSet<usize>,
+) -> Result<(usize, String), String> {
+    let mut distinct = BTreeMap::new();
+    let count = raw_rows.len().max(effective_rows.len());
+    for index in 0..count {
+        if used.contains(&index) {
+            continue;
+        }
+        let raw = raw_rows.get(index).copied();
+        let effective = effective_rows.get(index).copied();
+        let endpoint_matches = [raw, effective]
+            .into_iter()
+            .flatten()
+            .any(|candidate| normalized_fallback_endpoint(candidate) == *endpoint);
+        if !endpoint_matches {
+            continue;
+        }
+        let key = raw
+            .and_then(fallback_row_api_key)
+            .or_else(|| effective.and_then(fallback_row_api_key));
+        let Some(key) = key else {
+            continue;
+        };
+        if redact_credential_preview(key).as_deref() == Some(preview) {
+            distinct.insert(key.to_owned(), index);
+        }
+    }
+    match distinct.len() {
+        0 => Err(format!(
+            "{label}: fallback provider credential does not match any stored key for this endpoint"
+        )),
+        1 => distinct.into_iter().next().map_or_else(
+            || {
+                Err(format!(
+                    "{label}: fallback provider credential does not match any stored key for this endpoint"
+                ))
+            },
+            |(key, index)| Ok((index, key)),
+        ),
+        _ => Err(format!(
+            "{label}: fallback provider credential matches multiple stored keys"
+        )),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
@@ -1891,5 +2433,702 @@ mod tests {
             "http://127.0.0.1:9001/v1",
             "http://127.0.0.1:9002/v1"
         ));
+    }
+
+    const TEST_SECRET: [u8; 32] = [7; 32];
+
+    fn fallback_row(provider: &str, model: &str, base_url: &str, api_key: &str) -> Value {
+        json!({
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+        })
+    }
+
+    #[test]
+    fn credential_previews_are_deterministic_and_recognized() {
+        assert_eq!(redact_credential_preview(""), None);
+        assert_eq!(redact_credential_preview("   "), None);
+        assert_eq!(
+            redact_credential_preview("key-alpha-111111"),
+            Some("key-...1111".to_owned())
+        );
+        assert_eq!(
+            redact_credential_preview("  key-alpha-111111  "),
+            Some("key-...1111".to_owned())
+        );
+        assert_eq!(
+            redact_credential_preview("short"),
+            Some("****...****".to_owned())
+        );
+        assert!(is_redacted_credential_preview("key-...1111"));
+        assert!(is_redacted_credential_preview("****...****"));
+        let unicode_preview = redact_credential_preview("ééééééééé").unwrap();
+        assert_eq!(unicode_preview, "éééé...éééé");
+        assert!(is_redacted_credential_preview(&unicode_preview));
+        assert!(!is_redacted_credential_preview("key-alpha-111111"));
+        assert!(!is_redacted_credential_preview(""));
+        assert!(!is_redacted_credential_preview("key-...111"));
+    }
+
+    #[test]
+    fn fallback_key_tokens_bind_route_index_and_identity() {
+        let secret = [9_u8; 32];
+        let token = compute_fallback_key_token(&secret, "route-a", 0, "key-alpha-111111");
+        assert_eq!(token.len(), 24);
+        assert!(
+            token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{token}"
+        );
+        assert_eq!(
+            token,
+            compute_fallback_key_token(&secret, "route-a", 0, "key-alpha-111111")
+        );
+        assert_ne!(
+            token,
+            compute_fallback_key_token(&secret, "route-a", 1, "key-alpha-111111")
+        );
+        assert_ne!(
+            token,
+            compute_fallback_key_token(&secret, "route-b", 0, "key-alpha-111111")
+        );
+        assert_ne!(
+            token,
+            compute_fallback_key_token(&secret, "route-a", 0, "key-bravo-222222")
+        );
+    }
+
+    #[test]
+    fn fallback_get_redaction_previews_keys_and_binds_row_tokens() {
+        let raw = json!([
+            fallback_row(
+                "custom:alpha",
+                "m1",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+            fallback_row(
+                "custom:bravo",
+                "m2",
+                "http://127.0.0.1:9002/v1",
+                "key-bravo-222222"
+            ),
+        ]);
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+        let rows = redacted.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["api_key"], "key-...1111");
+        assert_eq!(rows[1]["api_key"], "key-...2222");
+        assert_eq!(
+            rows[0][FALLBACK_KEY_ID_FIELD],
+            compute_fallback_key_token(&TEST_SECRET, "route-a", 0, "key-alpha-111111")
+        );
+        assert_eq!(
+            rows[1][FALLBACK_KEY_ID_FIELD],
+            compute_fallback_key_token(&TEST_SECRET, "route-a", 1, "key-bravo-222222")
+        );
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains("key-alpha-111111"));
+        assert!(!serialized.contains("key-bravo-222222"));
+
+        // A client-supplied token field is stripped before a fresh one lands.
+        let supplied = json!([{
+            "provider": "custom:alpha",
+            "model": "m1",
+            "base_url": "http://127.0.0.1:9001/v1",
+            "api_key": "key-alpha-111111",
+            "_fallback_key_id": "0".repeat(24),
+        }]);
+        let redacted_supplied =
+            redact_route_fallback_providers(&TEST_SECRET, "route-a", &supplied, Some(&supplied));
+        assert_ne!(
+            redacted_supplied[0][FALLBACK_KEY_ID_FIELD],
+            json!("0".repeat(24))
+        );
+    }
+
+    #[test]
+    fn fallback_restore_keeps_keys_across_reorder_edit_and_delete() {
+        let raw = json!([
+            fallback_row(
+                "custom:alpha",
+                "m1",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+            fallback_row(
+                "custom:bravo",
+                "m2",
+                "http://127.0.0.1:9002/v1",
+                "key-bravo-222222"
+            ),
+        ]);
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+
+        // Reorder plus a model edit: each row keeps its own key via its token.
+        let mut moved_first = redacted[1].clone();
+        moved_first["model"] = json!("m2-edited");
+        let mut moved_second = redacted[0].clone();
+        moved_second["model"] = json!("m1-edited");
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &json!([moved_first, moved_second]),
+            Some(&raw),
+            Some(&raw),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored[0]["api_key"], "key-bravo-222222");
+        assert_eq!(restored[0]["model"], "m2-edited");
+        assert_eq!(restored[1]["api_key"], "key-alpha-111111");
+        assert_eq!(restored[1]["model"], "m1-edited");
+        assert!(!restored.to_string().contains(FALLBACK_KEY_ID_FIELD));
+
+        // Delete: submitting one row restores just that row.
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &json!([redacted[1].clone()]),
+            Some(&raw),
+            Some(&raw),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            restored,
+            json!([fallback_row(
+                "custom:bravo",
+                "m2",
+                "http://127.0.0.1:9002/v1",
+                "key-bravo-222222"
+            )])
+        );
+    }
+
+    #[test]
+    fn fallback_restore_rejects_cross_endpoint_theft_and_forged_tokens() {
+        let raw = json!([
+            fallback_row(
+                "custom:alpha",
+                "m1",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+            fallback_row(
+                "custom:bravo",
+                "m2",
+                "http://127.0.0.1:9002/v1",
+                "key-bravo-222222"
+            ),
+        ]);
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+
+        // Moving alpha's keyed row onto bravo's endpoint is refused.
+        let mut theft = redacted[0].clone();
+        theft["provider"] = json!("custom:bravo");
+        theft["base_url"] = json!("http://127.0.0.1:9002/v1");
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &json!([theft]),
+                Some(&raw),
+                Some(&raw)
+            )
+            .is_err()
+        );
+
+        // A forged token never resolves.
+        let mut forged = redacted[0].clone();
+        forged[FALLBACK_KEY_ID_FIELD] = json!("f".repeat(24));
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &json!([forged]),
+                Some(&raw),
+                Some(&raw)
+            )
+            .is_err()
+        );
+
+        // A tokenless stale preview with no stored state fails closed.
+        let stale = json!([fallback_row(
+            "custom:alpha",
+            "m1",
+            "http://127.0.0.1:9001/v1",
+            "key-...1111"
+        )]);
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &stale,
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fallback_restore_rejects_every_present_non_string_token() {
+        let raw = json!([fallback_row(
+            "custom:alpha",
+            "m1",
+            "http://127.0.0.1:9001/v1",
+            "key-alpha-111111"
+        )]);
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+        for token in [json!(7), Value::Null, json!(true), json!(""), json!("clé")] {
+            let mut submitted = redacted[0].clone();
+            submitted[FALLBACK_KEY_ID_FIELD] = token.clone();
+            assert!(
+                restore_route_fallback_providers(
+                    &TEST_SECRET,
+                    "model_map",
+                    "route-a",
+                    &json!([submitted]),
+                    Some(&raw),
+                    Some(&raw),
+                )
+                .is_err(),
+                "token {token} must not fall back to tokenless preview restoration"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_restore_consumes_each_stored_key_once() {
+        let raw = json!([fallback_row(
+            "custom:alpha",
+            "m1",
+            "http://127.0.0.1:9001/v1",
+            "key-alpha-111111"
+        )]);
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+        let keyed = json!([redacted[0].clone(), redacted[0].clone()]);
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &keyed,
+                Some(&raw),
+                Some(&raw),
+            )
+            .is_err()
+        );
+
+        let mut tokenless = redacted[0].clone();
+        tokenless
+            .as_object_mut()
+            .unwrap()
+            .remove(FALLBACK_KEY_ID_FIELD);
+        let tokenless = json!([tokenless.clone(), tokenless]);
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &tokenless,
+                Some(&raw),
+                Some(&raw),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fallback_restore_rejects_ambiguous_duplicate_previews_without_tokens() {
+        let raw = json!([
+            fallback_row(
+                "custom:alpha",
+                "m1",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+            fallback_row(
+                "custom:alpha",
+                "m2",
+                "http://127.0.0.1:9001/v1/",
+                "key-bravo-111111"
+            ),
+        ]);
+        // Both stored keys share their first and last four characters and the
+        // same normalized endpoint, and the submitted base URL only differs
+        // by a trailing slash.
+        let submitted = json!([fallback_row(
+            "custom:alpha",
+            "m1",
+            "http://127.0.0.1:9001/v1/",
+            "key-...1111"
+        )]);
+        let error = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &submitted,
+            Some(&raw),
+            Some(&raw),
+        )
+        .unwrap_err();
+        assert!(error.contains("multiple stored keys"), "{error}");
+
+        // A single distinct stored key still resolves without a token.
+        let single = json!([
+            fallback_row(
+                "custom:alpha",
+                "m1",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+            fallback_row(
+                "custom:alpha",
+                "m2",
+                "http://127.0.0.1:9001/v1",
+                "key-alpha-111111"
+            ),
+        ]);
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &submitted,
+            Some(&single),
+            Some(&single),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored[0]["api_key"], "key-alpha-111111");
+    }
+
+    #[test]
+    fn fallback_single_mapping_round_trips_through_redaction() {
+        let raw = json!(fallback_row(
+            "custom:alpha",
+            "m1",
+            "http://127.0.0.1:9001/v1",
+            "key-alpha-111111"
+        ));
+        let redacted = redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+        let rows = redacted.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["api_key"], "key-...1111");
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &redacted,
+            Some(&raw),
+            Some(&raw),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored, raw);
+
+        // An incomplete mapping stays an object on GET and passes through only
+        // when it exactly matches the stored raw value.
+        let incomplete = json!({"provider": "custom:alpha"});
+        assert_eq!(
+            redact_route_fallback_providers(
+                &TEST_SECRET,
+                "route-a",
+                &incomplete,
+                Some(&incomplete)
+            ),
+            incomplete
+        );
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &incomplete,
+                Some(&incomplete),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &json!({}),
+                Some(&raw),
+                None
+            )
+            .is_err()
+        );
+        let empty_raw = json!({});
+        assert_eq!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &json!({}),
+                Some(&empty_raw),
+                None
+            )
+            .unwrap()
+            .unwrap(),
+            json!({})
+        );
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &json!("nope"),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fallback_env_ref_templates_stay_attached_across_model_edits() {
+        let raw = json!([{
+            "provider": "custom:relay",
+            "model": "m1",
+            "base_url": "${RELAY_URL}/v1",
+        }]);
+        let effective = json!([{
+            "provider": "custom:relay",
+            "model": "m1",
+            "base_url": "http://127.0.0.1:9100/v1",
+        }]);
+        let redacted =
+            redact_route_fallback_providers(&TEST_SECRET, "route-a", &effective, Some(&raw));
+        let expected_identity = serde_json::to_string(&raw[0]).unwrap_or_default();
+        assert_eq!(
+            redacted[0][FALLBACK_KEY_ID_FIELD],
+            json!(compute_fallback_key_token(
+                &TEST_SECRET,
+                "route-a",
+                0,
+                &expected_identity
+            ))
+        );
+        assert!(redacted[0].get("api_key").is_none());
+
+        // A model edit keeps the edit and re-attaches the raw env-ref template.
+        let mut edited = redacted[0].clone();
+        edited["model"] = json!("m2");
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &json!([edited]),
+            Some(&raw),
+            Some(&effective),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored[0]["base_url"], "${RELAY_URL}/v1");
+        assert_eq!(restored[0]["model"], "m2");
+    }
+
+    #[test]
+    fn fallback_keyed_and_tokenless_restores_keep_env_templates() {
+        let raw = json!([{
+            "provider": "custom:relay",
+            "model": "m1",
+            "base_url": "${CUSTOM_URL}",
+            "api_key": "key-alpha-111111",
+        }]);
+        let effective = json!([{
+            "provider": "custom:relay",
+            "model": "m1",
+            "base_url": "http://127.0.0.1:9100/v1",
+            "api_key": "key-alpha-111111",
+        }]);
+        let redacted =
+            redact_route_fallback_providers(&TEST_SECRET, "route-a", &effective, Some(&raw));
+
+        let mut keyed = redacted[0].clone();
+        keyed["model"] = json!("m2");
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &json!([keyed]),
+            Some(&raw),
+            Some(&effective),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored[0]["api_key"], "key-alpha-111111");
+        assert_eq!(restored[0]["base_url"], "${CUSTOM_URL}");
+        assert_eq!(restored[0]["model"], "m2");
+
+        let mut tokenless = redacted[0].clone();
+        tokenless
+            .as_object_mut()
+            .unwrap()
+            .remove(FALLBACK_KEY_ID_FIELD);
+        tokenless["model"] = json!("m3");
+        tokenless["base_url"] = json!("${CUSTOM_URL}");
+        let restored = restore_route_fallback_providers(
+            &TEST_SECRET,
+            "model_map",
+            "route-a",
+            &json!([tokenless]),
+            Some(&raw),
+            Some(&effective),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored[0]["api_key"], "key-alpha-111111");
+        assert_eq!(restored[0]["base_url"], "${CUSTOM_URL}");
+        assert_eq!(restored[0]["model"], "m3");
+    }
+
+    #[test]
+    fn fallback_get_redaction_masks_every_non_string_api_key() {
+        for api_key in [
+            json!(12_345),
+            json!(true),
+            json!({"secret": "nested-credential"}),
+            json!(["nested-credential"]),
+        ] {
+            let raw = json!([{
+                "provider": "custom:alpha",
+                "model": "m1",
+                "base_url": "http://127.0.0.1:9001/v1",
+                "api_key": api_key.clone(),
+            }]);
+            let redacted =
+                redact_route_fallback_providers(&TEST_SECRET, "route-a", &raw, Some(&raw));
+            assert_eq!(redacted[0]["api_key"], "****...****", "{api_key}");
+            let serialized = redacted.to_string();
+            assert!(!serialized.contains("nested-credential"), "{serialized}");
+            assert!(!serialized.contains("12345"), "{serialized}");
+
+            // An incomplete single-mapping object keeps its shape and is
+            // masked just the same.
+            let incomplete = json!({
+                "provider": "custom:alpha",
+                "api_key": api_key.clone(),
+            });
+            let redacted_single = redact_route_fallback_providers(
+                &TEST_SECRET,
+                "route-a",
+                &incomplete,
+                Some(&incomplete),
+            );
+            assert_eq!(redacted_single["api_key"], "****...****", "{api_key}");
+            assert!(!redacted_single.to_string().contains("12345"), "{api_key}");
+        }
+    }
+
+    #[test]
+    fn fallback_incomplete_single_mapping_restores_only_to_the_stored_object() {
+        // A `${ENV_VAR}` template row: the GET renders the resolved endpoint,
+        // so the stored identity is the raw JSON and the row carries a token.
+        let raw = json!({
+            "provider": "custom:relay",
+            "base_url": "${RELAY_URL}",
+        });
+        let effective = json!({
+            "provider": "custom:relay",
+            "base_url": "http://127.0.0.1:9100/v1",
+        });
+        let redacted =
+            redact_route_fallback_providers(&TEST_SECRET, "route-a", &effective, Some(&raw));
+        assert!(redacted.is_object(), "{redacted}");
+        assert!(redacted.get(FALLBACK_KEY_ID_FIELD).is_some(), "{redacted}");
+        assert_eq!(redacted["base_url"], "http://127.0.0.1:9100/v1");
+        assert_eq!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &redacted,
+                Some(&raw),
+                Some(&effective),
+            )
+            .unwrap()
+            .unwrap(),
+            raw
+        );
+
+        // A redacted key on an incomplete row round-trips the same way.
+        let keyed = json!({
+            "provider": "custom:alpha",
+            "api_key": "key-alpha-111111",
+        });
+        let redacted_keyed =
+            redact_route_fallback_providers(&TEST_SECRET, "route-a", &keyed, Some(&keyed));
+        assert_eq!(redacted_keyed["api_key"], "key-...1111");
+        assert_eq!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &redacted_keyed,
+                Some(&keyed),
+                Some(&keyed),
+            )
+            .unwrap()
+            .unwrap(),
+            keyed
+        );
+
+        // A forged token, or a row whose restored shape differs from the
+        // stored object, is refused instead of being persisted.
+        let mut forged = redacted.clone();
+        forged[FALLBACK_KEY_ID_FIELD] = json!("f".repeat(24));
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &forged,
+                Some(&raw),
+                Some(&effective),
+            )
+            .is_err()
+        );
+        let mut edited = redacted.clone();
+        edited["timeout"] = json!(30);
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &edited,
+                Some(&raw),
+                Some(&effective),
+            )
+            .is_err()
+        );
+        let tokenless = json!({
+            "provider": "custom:relay",
+            "base_url": "${RELAY_URL}",
+            "timeout": 30,
+        });
+        assert!(
+            restore_route_fallback_providers(
+                &TEST_SECRET,
+                "model_map",
+                "route-a",
+                &tokenless,
+                Some(&raw),
+                Some(&effective),
+            )
+            .is_err()
+        );
     }
 }

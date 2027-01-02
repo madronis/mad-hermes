@@ -2313,7 +2313,14 @@ impl AppState {
         if keep_argument_space
             && matches!(
                 command.name,
-                "/theme" | "/model" | "/steer" | "/fork" | "/plan" | "/approvals"
+                "/theme"
+                    | "/model"
+                    | "/reasoning"
+                    | "/steer"
+                    | "/fork"
+                    | "/plan"
+                    | "/approvals"
+                    | "/yolo"
             )
         {
             self.append_composer(" ");

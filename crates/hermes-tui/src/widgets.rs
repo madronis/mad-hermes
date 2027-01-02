@@ -38,6 +38,141 @@ pub const MAX_PALETTE_ROWS: usize = 10;
 /// Maximum number of session rows shown at once.
 pub const MAX_SESSION_ROWS: usize = 8;
 
+/// One question shown in the terminal clarify panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClarifyPanelQuestion {
+    /// Full question text shown above the choices.
+    pub question: String,
+    /// Choices offered for this question.
+    pub choices: Vec<String>,
+}
+
+/// Conservative continuation indent used by clarify panel wrapping.
+const CLARIFY_CONTINUATION_INDENT: usize = 6;
+
+/// Minimum rows reserved for each custom-answer or guidance row.
+const CLARIFY_AUXILIARY_MIN_ROWS: usize = 2;
+
+fn clarify_wrapped_rows(text: &str, wrap_width: usize, subsequent_indent: usize) -> usize {
+    let first_width = wrap_width.max(1);
+    let continuation_width = first_width.saturating_sub(subsequent_indent).max(1);
+    text.split('\n')
+        .map(|line| {
+            let used = line.chars().count().max(UnicodeWidthStr::width(line));
+            if used <= first_width {
+                1
+            } else {
+                1 + used
+                    .saturating_sub(first_width)
+                    .div_ceil(continuation_width)
+            }
+        })
+        .sum()
+}
+
+fn clarify_choice_rows(choice: &str, index: usize, wrap_width: usize) -> usize {
+    let display = format!("  > [ ] {}. {choice}", index.saturating_add(1));
+    clarify_wrapped_rows(&display, wrap_width, CLARIFY_CONTINUATION_INDENT)
+}
+
+/// Whether a clarify panel needs more rows than the terminal can show.
+///
+/// The estimate is deliberately generous: it wraps question and choice text,
+/// counts custom-answer and guidance rows, and reserves a locked-answer row for
+/// every question in a multi-question batch.
+#[must_use]
+pub fn clarify_panel_overflows(
+    questions: &[ClarifyPanelQuestion],
+    term_cols: u16,
+    term_rows: u16,
+    panel_reserved_below: u16,
+) -> bool {
+    if questions.is_empty() {
+        return false;
+    }
+
+    let wrap_width = usize::from(term_cols)
+        .saturating_sub(8)
+        .min(60)
+        .saturating_sub(6)
+        .max(8);
+    let max_choice_rows = questions
+        .iter()
+        .flat_map(|prompt| prompt.choices.iter())
+        .enumerate()
+        .map(|(index, choice)| clarify_choice_rows(choice, index, wrap_width))
+        .max()
+        .unwrap_or(0);
+    let auxiliary_rows = clarify_wrapped_rows(
+        "Other (type your answer)",
+        wrap_width,
+        CLARIFY_CONTINUATION_INDENT,
+    )
+    .max(CLARIFY_AUXILIARY_MIN_ROWS)
+    .saturating_add(
+        clarify_wrapped_rows(
+            "Guidance: choose one option or type your own answer.",
+            wrap_width,
+            CLARIFY_CONTINUATION_INDENT,
+        )
+        .max(CLARIFY_AUXILIARY_MIN_ROWS),
+    );
+    let locked_rows_per_question = if questions.len() > 1 {
+        max_choice_rows.max(1)
+    } else {
+        0
+    };
+
+    let mut total_rows = 0_usize;
+    let mut max_expanded_rows = 0_usize;
+    for prompt in questions {
+        let prompt_rows =
+            clarify_wrapped_rows(&prompt.question, wrap_width, CLARIFY_CONTINUATION_INDENT)
+                .saturating_add(1);
+        total_rows = total_rows
+            .saturating_add(prompt_rows)
+            .saturating_add(locked_rows_per_question);
+
+        let choice_rows = prompt
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| clarify_choice_rows(choice, index, wrap_width))
+            .fold(0_usize, usize::saturating_add);
+        max_expanded_rows = max_expanded_rows.max(choice_rows.saturating_add(auxiliary_rows));
+    }
+
+    let visible_rows = usize::from(term_rows)
+        .saturating_sub(usize::from(panel_reserved_below))
+        .saturating_sub(3);
+    total_rows.saturating_add(max_expanded_rows) > visible_rows
+}
+
+/// Full scrollback echo to print before an overflowing clarify panel.
+///
+/// Returns `None` when the panel fits or there are no questions.
+#[must_use]
+pub fn clarify_panel_scrollback_echo(
+    questions: &[ClarifyPanelQuestion],
+    term_cols: u16,
+    term_rows: u16,
+    panel_reserved_below: u16,
+) -> Option<String> {
+    if questions.is_empty()
+        || !clarify_panel_overflows(questions, term_cols, term_rows, panel_reserved_below)
+    {
+        return None;
+    }
+    Some(format!(
+        "\n{}\n",
+        questions
+            .iter()
+            .map(|prompt| prompt.question.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    ))
+}
+
 /// Maximum reasoning lines rendered from one collapsed block when expanded.
 const MAX_REASONING_LINES: usize = 12;
 
@@ -1562,9 +1697,12 @@ pub(crate) fn session_picker_lines(view: &UiView, palette: &Palette) -> Vec<Line
 /// The layout adapts to the modal's real text area (`width` usable columns,
 /// `height` usable rows): every two-column row scales its description columns
 /// to `width` so rows never wrap, and the section stack compacts to fit
-/// `height` with the version footer pinned as the last visible row.  The
-/// hotkey section yields before any command row; below the minimum height the
-/// command list itself is truncated behind an enlargement hint.
+/// `height` with the version footer pinned as the last visible row.  When the
+/// two-column command grid would crowd the hotkey section out but a
+/// three-column grid fits beside it, commands flow into three columns so
+/// every command name stays visible untruncated.  The hotkey section yields
+/// before any command row; below the minimum height the command list itself
+/// is truncated behind an enlargement hint.
 pub(crate) fn help_modal_lines(
     palette: &Palette,
     labels: Option<&TuiLabels>,
@@ -1615,29 +1753,67 @@ pub(crate) fn help_modal_lines(
         ("Ctrl+D", "quit"),
         ("?", "show this help"),
     ];
+    let two_col_hotkeys = 1 + hotkeys_list.len().div_ceil(2);
+    let two_col_commands = 1 + SLASH_COMMANDS.len().div_ceil(2);
+    let three_col_commands = 1 + SLASH_COMMANDS.len().div_ceil(3);
+    // When the two-column command grid would crowd the hotkey section out of
+    // the modal but a three-column grid fits beside the full hotkey list,
+    // commands flow into three columns so every command stays visible.
+    let use_three_col_commands = width >= 50
+        && height < two_col_hotkeys + two_col_commands + 1
+        && height > two_col_hotkeys + three_col_commands;
     let mut command_rows = vec![Line::styled(
         truncate_display_width(commands, bounded),
         heading,
     )];
-    for pair in SLASH_COMMANDS.chunks(2) {
-        let mut spans = Vec::with_capacity(5);
-        for (column, command) in pair.iter().enumerate() {
-            if column == 1 {
-                spans.push(Span::raw("  "));
+    if use_three_col_commands {
+        let third = width.saturating_sub(4) / 3;
+        // Names keep their natural width so none is ever truncated; `third`
+        // stays above the longest name because the grid needs `width >= 50`.
+        let name_columns = SLASH_COMMANDS
+            .iter()
+            .map(|command| command.name.len())
+            .max()
+            .unwrap_or(0)
+            .min(third);
+        let description_columns = third.saturating_sub(name_columns + 1);
+        for triple in SLASH_COMMANDS.chunks(3) {
+            let mut spans = Vec::with_capacity(8);
+            for (column, command) in triple.iter().enumerate() {
+                if column > 0 {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    padded_display_width(command.name, name_columns),
+                    heading,
+                ));
+                spans.push(Span::styled(
+                    padded_display_width(command.description, description_columns),
+                    secondary,
+                ));
             }
-            spans.push(Span::styled(
-                padded_display_width(command.name, name_width),
-                heading,
-            ));
-            spans.push(Span::styled(
-                padded_display_width(command.description, description_width),
-                secondary,
-            ));
+            command_rows.push(Line::from(spans));
         }
-        command_rows.push(Line::from(spans));
+    } else {
+        for pair in SLASH_COMMANDS.chunks(2) {
+            let mut spans = Vec::with_capacity(5);
+            for (column, command) in pair.iter().enumerate() {
+                if column == 1 {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    padded_display_width(command.name, name_width),
+                    heading,
+                ));
+                spans.push(Span::styled(
+                    padded_display_width(command.description, description_width),
+                    secondary,
+                ));
+            }
+            command_rows.push(Line::from(spans));
+        }
     }
 
-    let two_col_hotkeys = 1 + hotkeys_list.len().div_ceil(2);
     let use_three_col_hotkeys = width >= 54 && height < two_col_hotkeys + command_rows.len() + 1;
     let mut hotkey_rows = vec![Line::styled(
         truncate_display_width(hotkeys, bounded),
@@ -3424,5 +3600,65 @@ mod tests {
         let footer = help_lines.last().expect("footer present");
         assert!(line_text(footer).contains(crate::CRATE_VERSION));
         assert!(!line_text(footer).contains("漢漢"));
+    }
+
+    #[test]
+    fn clarify_panel_short_question_fits_without_scrollback_echo() {
+        let questions = vec![ClarifyPanelQuestion {
+            question: "Which option?".to_owned(),
+            choices: vec!["One".to_owned(), "Two".to_owned()],
+        }];
+        assert!(!clarify_panel_overflows(&questions, 100, 24, 0));
+        assert_eq!(clarify_panel_scrollback_echo(&questions, 100, 24, 0), None);
+    }
+
+    #[test]
+    fn clarify_panel_long_plan_and_wrapped_batch_echo_the_full_questions() {
+        let long_plan = "First inspect the failing deployment, then compare the rendered config, and finally report the exact command that must be rerun without hiding any detail. ".repeat(6);
+        let plan_questions = vec![
+            ClarifyPanelQuestion {
+                question: long_plan.clone(),
+                choices: vec!["Continue".to_owned(), "Stop".to_owned()],
+            },
+            ClarifyPanelQuestion {
+                question: "Which environment should receive the fix?".to_owned(),
+                choices: vec!["staging".to_owned(), "production".to_owned()],
+            },
+            ClarifyPanelQuestion {
+                question: "When should the rollout happen?".to_owned(),
+                choices: vec!["now".to_owned(), "later".to_owned()],
+            },
+        ];
+        assert!(clarify_panel_overflows(&plan_questions, 80, 24, 0));
+        let plan_echo =
+            clarify_panel_scrollback_echo(&plan_questions, 80, 24, 0).expect("overflow echo");
+        assert!(plan_echo.contains(long_plan.as_str()));
+        assert_eq!(
+            plan_echo,
+            format!(
+                "\n{}\n",
+                plan_questions
+                    .iter()
+                    .map(|question| question.question.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            )
+        );
+
+        let wrapped_choices = (1..=8)
+            .map(|index| {
+                format!(
+                    "Choice {index} keeps enough detail to wrap across several terminal rows without dropping its ending."
+                )
+            })
+            .collect::<Vec<_>>();
+        let batch = vec![ClarifyPanelQuestion {
+            question: "Pick the deployment window that best matches the maintenance plan."
+                .to_owned(),
+            choices: wrapped_choices,
+        }];
+        assert!(clarify_panel_overflows(&batch, 80, 24, 0));
+        let batch_echo = clarify_panel_scrollback_echo(&batch, 80, 24, 0).expect("batch echo");
+        assert!(batch_echo.contains(batch[0].question.as_str()));
     }
 }

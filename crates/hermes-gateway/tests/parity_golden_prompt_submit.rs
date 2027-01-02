@@ -316,9 +316,25 @@ fn canonicalize_frame(frame: &mut Value) {
     if frame.get("method").and_then(Value::as_str) != Some("event") {
         return;
     }
-    let Some(params) = frame.get_mut("params") else {
+    let Some(params) = frame.get_mut("params").and_then(Value::as_object_mut) else {
         return;
     };
+    if let Some(replay_epoch) = params.get("replay_epoch") {
+        assert!(
+            replay_epoch
+                .as_str()
+                .is_some_and(|epoch| !epoch.is_empty() && epoch.starts_with("live-")),
+            "live replay epoch must be a non-empty live-prefixed string"
+        );
+    }
+    params.remove("replay_epoch");
+    if let Some(seq) = params.get("seq") {
+        assert!(
+            seq.as_i64().is_some_and(|seq| seq >= 1),
+            "live sequence must be a positive integer"
+        );
+    }
+    params.remove("seq");
     if params.get("type").and_then(Value::as_str) != Some("message.start") {
         return;
     }

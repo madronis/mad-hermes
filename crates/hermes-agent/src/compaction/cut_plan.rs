@@ -60,6 +60,23 @@ impl CutWindow {
     }
 }
 
+/// Whether restoring a reply preserves the required post-persistence shrink.
+///
+/// The persisted marker is part of the restored anchor on disk, so its token
+/// overhead must be included before comparing the restored size with the input.
+#[must_use]
+pub const fn restored_reply_preserves_shrink(
+    rough_in_tokens: usize,
+    rough_out_tokens: usize,
+    anchor_tokens_without_persisted_marker: usize,
+    persisted_marker_overhead_tokens: usize,
+) -> bool {
+    let stamped_anchor_tokens =
+        anchor_tokens_without_persisted_marker.saturating_add(persisted_marker_overhead_tokens);
+    !(rough_out_tokens < rough_in_tokens
+        && rough_in_tokens < rough_out_tokens.saturating_add(stamped_anchor_tokens))
+}
+
 /// Push a compress-start boundary forward past orphan result rows.
 #[must_use]
 pub fn align_boundary_forward(messages: &[Message], mut index: usize) -> usize {
@@ -541,10 +558,19 @@ mod tests {
         CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
         find_last_assistant_idx, find_last_user_idx, has_scaffolding_flag, is_real_user_turn,
         is_user_role_scaffolding, real_user_indices_desc, reply_turn_start_candidates,
-        sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
-        strip_interrupted_tool_tails, tool_call_id_variants, walk_tail_budget,
+        restored_reply_preserves_shrink, sanitize_replay_history, sanitize_tool_pairs,
+        strip_dangling_tool_call_tail, strip_interrupted_tool_tails, tool_call_id_variants,
+        walk_tail_budget,
     };
     use hermes_core::user_provenance::TODO_INJECTION_HEADER;
+
+    #[test]
+    fn restored_reply_shrink_guard_includes_the_persisted_marker() {
+        assert!(restored_reply_preserves_shrink(100, 80, 20, 0));
+        assert!(!restored_reply_preserves_shrink(100, 80, 20, 1));
+        assert!(restored_reply_preserves_shrink(80, 100, usize::MAX, 1));
+        assert!(restored_reply_preserves_shrink(100, 100, usize::MAX, 1));
+    }
 
     fn assistant_call(id: &str) -> Message {
         Message::assistant(

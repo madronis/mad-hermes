@@ -86,6 +86,8 @@ pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
 
+pub use ws_rpc_ops::normalize_theme_apply_response;
+
 pub use a2a::{
     A2AAgentCard, A2AAuthConfig, A2AAuthScheme, A2AExecutionBackend, A2ARuntimeConfig, A2ASkill,
     A2ATask, A2ATaskState, DEFAULT_A2A_TASK_TIMEOUT, MAX_A2A_OUTPUT_BYTES, MAX_A2A_PROMPT_BYTES,

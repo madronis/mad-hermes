@@ -2160,6 +2160,31 @@ fn mcp_server_test(state: &RuntimeState, object: &Map<String, Value>) -> RpcResu
     }))
 }
 
+/// Normalize a `theme.apply` RPC answer into a response object.
+///
+/// An empty or absent answer falls back to `unanswered`. A valid JSON object
+/// answer is returned as-is. Any other answer (invalid JSON, or valid
+/// non-object JSON such as `null`, `5`, `[]`, or `"ok"`) becomes
+/// `{"success": true, "text": <answer>}` so a textual ack still reads as a
+/// success instead of failing the RPC.
+#[must_use]
+pub fn normalize_theme_apply_response(
+    answer: Option<&str>,
+    unanswered: &Map<String, Value>,
+) -> Map<String, Value> {
+    let Some(answer) = answer.filter(|answer| !answer.is_empty()) else {
+        return unanswered.clone();
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(answer) {
+        map
+    } else {
+        let mut normalized = Map::new();
+        normalized.insert("success".to_owned(), Value::Bool(true));
+        normalized.insert("text".to_owned(), Value::String(answer.to_owned()));
+        normalized
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2776,6 +2801,53 @@ mod tests {
                 assert!(preset["requires_cli"].as_bool().unwrap_or(false));
                 assert!(!preset["ws_add_supported"].as_bool().unwrap_or(true));
             }
+        }
+    }
+
+    #[test]
+    fn theme_apply_answers_normalize_to_object_responses() {
+        let unanswered = json!({"applied": false, "text": "previous"})
+            .as_object()
+            .cloned()
+            .unwrap();
+
+        // An empty or absent answer keeps the unanswered map untouched.
+        assert_eq!(
+            normalize_theme_apply_response(None, &unanswered),
+            unanswered
+        );
+        assert_eq!(
+            normalize_theme_apply_response(Some(""), &unanswered),
+            unanswered
+        );
+
+        // A valid JSON object answer is returned as-is.
+        let object = json!({"success": true, "theme": "dark"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            normalize_theme_apply_response(
+                Some(r#"{"success": true, "theme": "dark"}"#),
+                &unanswered
+            ),
+            object
+        );
+
+        // Valid non-object JSON and plain text normalize to a textual success.
+        for answer in ["null", "5", "[]", "\"ok\"", "theme applied, thanks"] {
+            let normalized = normalize_theme_apply_response(Some(answer), &unanswered);
+            assert_eq!(
+                normalized.get("success"),
+                Some(&Value::Bool(true)),
+                "{answer}"
+            );
+            assert_eq!(
+                normalized.get("text"),
+                Some(&Value::String(answer.to_owned())),
+                "{answer}"
+            );
+            assert_eq!(normalized.get("applied"), None, "{answer}");
         }
     }
 }

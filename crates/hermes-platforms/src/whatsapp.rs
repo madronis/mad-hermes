@@ -56,6 +56,9 @@ const MAX_OUTBOUND_CHUNKS: usize = 32;
 /// Maximum `hub.mode` length echoed in a validation error, in characters.
 const MAX_WEBHOOK_MODE_CHARS: usize = 64;
 
+/// Maximum WhatsApp Cloud interactive card body length, in characters.
+const WHATSAPP_CLARIFY_CARD_BODY_MAX_CHARS: usize = 1_024;
+
 /// Maximum phone number id length, in characters.
 const MAX_PHONE_NUMBER_ID_CHARS: usize = 128;
 
@@ -126,6 +129,64 @@ pub fn plan_whatsapp_voice_audio(
             "application/octet-stream".to_owned()
         },
         needs_opus_conversion: codec.is_some(),
+    }
+}
+
+/// One WhatsApp clarify card after applying the Cloud API body limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhatsAppClarifyCardPlan {
+    /// Full clarify prompt to send as text before the interactive card when the
+    /// card body cannot carry every choice.
+    pub overflow_pre_message: Option<String>,
+    /// Body attached to the interactive clarify card.
+    pub card_body: String,
+}
+
+/// Plan a WhatsApp Cloud clarify card body and its optional overflow message.
+///
+/// The first ten raw choices are inspected; each is trimmed, empty entries are
+/// removed, and at most ten choices are numbered. When the full card body
+/// exceeds the Cloud API limit, the complete body is returned as a standalone
+/// pre-message and the card body is truncated on a character boundary.
+#[must_use]
+pub fn plan_whatsapp_clarify_card_body(
+    question: &str,
+    choices: &[String],
+) -> WhatsAppClarifyCardPlan {
+    let mut kept_choices = Vec::new();
+    // Only the first ten raw entries are inspected, before trimming or
+    // skipping empties, matching the upstream `choices[:10]` slice.
+    for candidate in choices.iter().take(10) {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        kept_choices.push(candidate);
+        if kept_choices.len() == 10 {
+            break;
+        }
+    }
+
+    let numbered_choices = kept_choices
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| format!("{}. {candidate}", index.saturating_add(1)))
+        .collect::<Vec<_>>();
+    let full_body = format!("\u{2753} {question}\n\n{}", numbered_choices.join("\n"));
+
+    if full_body.chars().count() > WHATSAPP_CLARIFY_CARD_BODY_MAX_CHARS {
+        WhatsAppClarifyCardPlan {
+            overflow_pre_message: Some(full_body.clone()),
+            card_body: full_body
+                .chars()
+                .take(WHATSAPP_CLARIFY_CARD_BODY_MAX_CHARS)
+                .collect(),
+        }
+    } else {
+        WhatsAppClarifyCardPlan {
+            overflow_pre_message: None,
+            card_body: full_body,
+        }
     }
 }
 
@@ -755,6 +816,41 @@ mod tests {
         let other = plan_whatsapp_voice_audio(b"not ogg".to_vec(), |_| None);
         assert_eq!(other.kind, WhatsAppVoiceKind::Document);
         assert!(!other.needs_opus_conversion);
+    }
+
+    #[test]
+    fn whatsapp_clarify_card_fits_short_prompts_and_trims_choices() {
+        let choices = (0..12)
+            .map(|index| {
+                if index == 1 {
+                    "   ".to_owned()
+                } else {
+                    format!(" choice-{index} ")
+                }
+            })
+            .collect::<Vec<_>>();
+        let plan = plan_whatsapp_clarify_card_body("Which option?", &choices);
+        assert_eq!(plan.overflow_pre_message, None);
+        assert!(plan.card_body.starts_with("\u{2753} Which option?\n\n"));
+        assert!(plan.card_body.contains("1. choice-0"));
+        assert!(plan.card_body.contains("2. choice-2"));
+        assert!(!plan.card_body.contains("choice-11"));
+        assert!(!plan.card_body.contains("\n11. "));
+    }
+
+    #[test]
+    fn whatsapp_clarify_card_keeps_full_overflow_text_before_a_utf8_safe_card() {
+        let question = "\u{e9}".repeat(1_200);
+        let choices = vec!["yes".to_owned(), "no".to_owned()];
+        let full_body = format!("\u{2753} {question}\n\n1. yes\n2. no");
+        let plan = plan_whatsapp_clarify_card_body(&question, &choices);
+        assert_eq!(plan.overflow_pre_message, Some(full_body));
+        assert_eq!(
+            plan.card_body.chars().count(),
+            WHATSAPP_CLARIFY_CARD_BODY_MAX_CHARS
+        );
+        assert!(plan.card_body.starts_with('\u{2753}'));
+        assert!(std::str::from_utf8(plan.card_body.as_bytes()).is_ok());
     }
 
     #[test]

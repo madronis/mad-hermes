@@ -6092,6 +6092,7 @@ mod tests {
             // The hub fixture serves its index over loopback HTTP, which the
             // default SSRF policy refuses.
             config.security.allow_private_urls = true;
+            config.security.require_https_downloads = false;
             Self {
                 _home_dir: home_dir,
                 home,
@@ -6134,8 +6135,8 @@ mod tests {
         SkillHubAgent::new()
     }
 
-    /// Serve one Skills Hub index naming the v2 bundle and the v2 bundle body.
-    async fn serve_hub_index(skill_body_v2: &str) -> String {
+    /// Serve one Skills Hub index and distinct v1 and v2 bundle bodies.
+    async fn serve_hub_index(skill_body_v1: &str, skill_body_v2: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -6147,19 +6148,38 @@ mod tests {
             "download_url": format!("{base}/SKILL.md"),
             "sha256": Redactor::sha256_hex(skill_body_v2.as_bytes()),
         });
-        let shared = Arc::new((json!([entry]), skill_body_v2.to_owned()));
-        let app = Router::new()
-            .route(
-                "/index.json",
-                get(|State(state): State<Arc<(Value, String)>>| async move {
-                    axum::Json(state.0.clone())
-                }),
-            )
-            .route(
-                "/SKILL.md",
-                get(|State(state): State<Arc<(Value, String)>>| async move { state.1.clone() }),
-            )
-            .with_state(shared);
+        let shared = Arc::new((
+            json!([entry]),
+            skill_body_v1.to_owned(),
+            skill_body_v2.to_owned(),
+        ));
+        let app =
+            Router::new()
+                .route(
+                    "/index.json",
+                    get(
+                        |State(state): State<Arc<(Value, String, String)>>| async move {
+                            axum::Json(state.0.clone())
+                        },
+                    ),
+                )
+                .route(
+                    "/v1/SKILL.md",
+                    get(
+                        |State(state): State<Arc<(Value, String, String)>>| async move {
+                            state.1.clone()
+                        },
+                    ),
+                )
+                .route(
+                    "/SKILL.md",
+                    get(
+                        |State(state): State<Arc<(Value, String, String)>>| async move {
+                            state.2.clone()
+                        },
+                    ),
+                )
+                .with_state(shared);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -13339,6 +13359,7 @@ mod tests {
         assert!(
             payload["error"]
                 .as_str()
+                .or_else(|| payload["error"]["message"].as_str())
                 .is_some_and(|error| error.contains("never-installed")),
             "{payload}"
         );
@@ -13349,7 +13370,7 @@ mod tests {
         let skill_body_v1 =
             "---\nname: test-skill\ndescription: Test skill\nversion: 1.0.0\n---\n\n# Test skill\n";
         let skill_body_v2 = "---\nname: test-skill\ndescription: Test skill\nversion: 2.0.0\n---\n\n# Test skill, updated\n";
-        let base = serve_hub_index(skill_body_v2).await;
+        let base = serve_hub_index(skill_body_v1, skill_body_v2).await;
         let agent = skill_hub_agent();
         let lock_path = agent.home.root().join("skills.lock.json");
         let skills_dir = agent.home.skills_dir();
@@ -13358,7 +13379,7 @@ mod tests {
             version: "1.0.0".to_owned(),
             description: "Test skill".to_owned(),
             source: hermes_ecosystem::SkillHubSource::GitHub,
-            download_url: format!("{base}/SKILL.md"),
+            download_url: format!("{base}/v1/SKILL.md"),
             sha256: Redactor::sha256_hex(skill_body_v1.as_bytes()),
             category: None,
             tags: Vec::new(),

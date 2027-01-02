@@ -260,6 +260,296 @@ pub fn whisper_cpp_model_error(model_name: &str) -> Option<String> {
     ))
 }
 
+/// Default Groq transcription model.
+const GROQ_DEFAULT_MODEL: &str = "whisper-large-v3-turbo";
+
+/// OpenAI transcription models that Groq does not serve.
+const OPENAI_ONLY_STT_MODELS: &[&str] = &[
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-4o-transcribe-diarize",
+    "gpt-transcribe",
+    "whisper-1",
+];
+
+/// Groq transcription models that OpenAI does not serve.
+const GROQ_ONLY_STT_MODELS: &[&str] = &["whisper-large-v3", "whisper-large-v3-turbo"];
+
+/// Groq models that were shut down: a config still naming one is remapped.
+const RETIRED_GROQ_STT_MODELS: &[&str] = &["distil-whisper-large-v3-en"];
+
+/// Host of OpenAI's own API.
+const OPENAI_API_HOST: &str = "api.openai.com";
+
+/// The model a transcription request sends to `provider`, given the one its
+/// config names.
+///
+/// A name the vendor does not serve (it belongs to the other vendor, or Groq
+/// shut it down) is replaced by the vendor's default, and only where that
+/// vendor really receives the request:
+///
+/// - `groq` always replaces it: a proxy in front of Groq still hands the
+///   request to Groq, which serves only its own models;
+/// - `openai` replaces it for OpenAI itself (`base_url` unset, or on host
+///   `api.openai.com`) and for the Nous gateway that passes speech on to
+///   OpenAI (`is_managed_openai_audio_gateway`).
+///
+/// Any other `openai` address may be someone's own OpenAI-compatible server,
+/// which can serve any name, so the configured name is kept there. Every other
+/// provider serves the name it is given. A model that was not configured is
+/// the vendor's own default.
+#[must_use]
+pub fn resolve_served_stt_model(
+    provider: &str,
+    configured_model: &str,
+    base_url: Option<&str>,
+    is_managed_openai_audio_gateway: bool,
+) -> String {
+    let provider = provider.trim();
+    let model = configured_model.trim();
+    let (foreign, default) = if provider.eq_ignore_ascii_case("groq") {
+        (Some(OPENAI_ONLY_STT_MODELS), GROQ_DEFAULT_MODEL)
+    } else if provider.eq_ignore_ascii_case("openai") {
+        let reaches_openai = base_url_reaches_openai(base_url) || is_managed_openai_audio_gateway;
+        (
+            reaches_openai.then_some(GROQ_ONLY_STT_MODELS),
+            OPENAI_DEFAULT_MODEL,
+        )
+    } else {
+        return model.to_owned();
+    };
+    if model.is_empty() {
+        return default.to_owned();
+    }
+    let unserved = foreign.is_some_and(|foreign| {
+        foreign
+            .iter()
+            .chain(RETIRED_GROQ_STT_MODELS)
+            .any(|name| name.eq_ignore_ascii_case(model))
+    });
+    if unserved {
+        tracing::info!("STT model '{model}' is not available on {provider}, using {default}");
+        default.to_owned()
+    } else {
+        model.to_owned()
+    }
+}
+
+/// Whether a base URL reaches OpenAI's own API: none is configured, or its
+/// host is OpenAI's.
+fn base_url_reaches_openai(base_url: Option<&str>) -> bool {
+    base_url.is_none_or(|base_url| {
+        base_url.trim().is_empty() || base_url_host_matches(base_url, OPENAI_API_HOST)
+    })
+}
+
+/// Whether the host of `base_url` is `domain` or one of its subdomains.
+///
+/// The host is read from the parsed URL, so a lookalike (`domain` used as a
+/// path segment, or as the end of a longer name) does not match. A bare
+/// `host[:port][/path]` is read as well as a full URL.
+fn base_url_host_matches(base_url: &str, domain: &str) -> bool {
+    let trimmed = base_url.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(url) = Url::parse(&candidate) else {
+        return false;
+    };
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == domain
+            || host
+                .strip_suffix(domain.as_str())
+                .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
+    })
+}
+
+/// The model one OpenAI-compatible transcription endpoint actually serves.
+///
+/// A Groq destination reached through a compatible base URL runs Groq's
+/// models, and every other destination is an OpenAI-style route. The
+/// configured name is kept unless that vendor cannot serve it; an unset name
+/// becomes the vendor's own default.
+fn resolved_model_for_endpoint(configured: Option<&str>, endpoint: &Url) -> String {
+    let provider = if base_url_host_matches(endpoint.as_str(), "api.groq.com")
+        || base_url_host_matches(endpoint.as_str(), "groq.com")
+    {
+        "groq"
+    } else {
+        "openai"
+    };
+    resolve_served_stt_model(
+        provider,
+        configured.unwrap_or(""),
+        Some(endpoint.as_str()),
+        false,
+    )
+}
+
+/// The vocabulary a Mistral Voxtral transcription sends, and the entries
+/// that were split to build it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMistralContextBias {
+    /// One token per item, in the order the config lists them.
+    pub tokens: Vec<String>,
+    /// Config entries that held a space or a comma, each once and in the
+    /// order written, so the caller warns about each of them once.
+    pub split_multi_token_entries: Vec<String>,
+}
+
+/// The vocabulary bias a Mistral transcription sends.
+///
+/// `mistral_bias` (`stt.mistral.context_bias`) is used when it yields at
+/// least one token; otherwise `global_bias` (`stt.context_bias`) is read the
+/// same way. The API answers HTTP 400 (code 3051) to an item holding a space
+/// or a comma, so every entry is split on commas and whitespace into single
+/// tokens. An entry split into several is reported in
+/// [`ResolvedMistralContextBias::split_multi_token_entries`].
+#[must_use]
+pub fn resolve_mistral_context_bias(
+    mistral_bias: Option<&[String]>,
+    global_bias: Option<&[String]>,
+) -> ResolvedMistralContextBias {
+    for source in [mistral_bias, global_bias].into_iter().flatten() {
+        let resolved = split_context_bias(source);
+        if !resolved.tokens.is_empty() {
+            return resolved;
+        }
+    }
+    ResolvedMistralContextBias {
+        tokens: Vec::new(),
+        split_multi_token_entries: Vec::new(),
+    }
+}
+
+/// Split every entry of one `context_bias` list into the tokens it names.
+fn split_context_bias(entries: &[String]) -> ResolvedMistralContextBias {
+    let mut resolved = ResolvedMistralContextBias {
+        tokens: Vec::new(),
+        split_multi_token_entries: Vec::new(),
+    };
+    for entry in entries {
+        let mut entry_tokens = 0_usize;
+        for token in entry
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .filter(|token| !token.is_empty())
+        {
+            entry_tokens += 1;
+            resolved.tokens.push(token.to_owned());
+        }
+        let split = entry_tokens > 1;
+        if split && !resolved.split_multi_token_entries.contains(entry) {
+            resolved.split_multi_token_entries.push(entry.clone());
+        }
+    }
+    resolved
+}
+
+/// What an error message says when it names the vocabulary, or the status
+/// that may have refused it.
+const MISTRAL_BIAS_REJECTION_MARKERS: &[&str] = &["context_bias", "context bias", "status 400"];
+
+/// Whether a failed Mistral request is worth one retry without the vocabulary:
+/// the status is 400, or the error names the vocabulary.
+///
+/// This decides that a retry is worth its cost, not that the vocabulary is at
+/// fault. The server names the vocabulary only sometimes, so an unrelated 400
+/// (an unknown model, corrupt audio) qualifies as well. An outage, a refused
+/// key or a timeout is left alone: neither its status nor its message says so.
+#[must_use]
+pub fn may_be_mistral_context_bias_rejection(
+    status_code: Option<u16>,
+    error_message: &str,
+) -> bool {
+    if status_code == Some(400) {
+        return true;
+    }
+    let message = error_message.to_ascii_lowercase();
+    MISTRAL_BIAS_REJECTION_MARKERS
+        .iter()
+        .any(|marker| message.contains(*marker))
+}
+
+/// How a Mistral transcription sent with a vocabulary bias ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MistralSttAttemptOutcome<T, E> {
+    /// The request produced its result.
+    Transcribed {
+        /// What the request that succeeded returned.
+        value: T,
+        /// Vocabulary terms the request that produced `value` carried.
+        active_bias_terms: usize,
+        /// The vocabulary was refused and `value` came from a retry without
+        /// it. The retry succeeding is what earns the warning about the
+        /// configured vocabulary: when the retry fails too, the vocabulary is
+        /// not shown to be at fault and nothing is said about it.
+        earned_vocabulary_rejection_warning: bool,
+    },
+    /// The transcription failed: the error of the first request, also when a
+    /// retry was made.
+    Failed(E),
+}
+
+/// Run one Mistral transcription with its vocabulary `tokens`, retrying once
+/// without the vocabulary when the server may have refused it.
+///
+/// A refused vocabulary must never cost the transcription, so a failure that
+/// [`may_be_mistral_context_bias_rejection`] accepts is retried once with no
+/// tokens. The retry succeeding earns the vocabulary warning
+/// ([`MistralSttAttemptOutcome::Transcribed`]); when the retry fails too, the
+/// first request's error is the one returned and the vocabulary is not blamed
+/// for a failure it did not cause.
+#[must_use]
+pub fn run_mistral_stt_with_bias_fallback<T, E, F>(
+    tokens: &[String],
+    mut attempt: F,
+) -> MistralSttAttemptOutcome<T, E>
+where
+    F: FnMut(&[String]) -> Result<T, (Option<u16>, String, E)>,
+{
+    match attempt(tokens) {
+        Ok(value) => MistralSttAttemptOutcome::Transcribed {
+            value,
+            active_bias_terms: tokens.len(),
+            earned_vocabulary_rejection_warning: false,
+        },
+        Err((status, message, original_error)) => {
+            retry_without_vocabulary(tokens, status, &message, original_error, &mut attempt)
+        }
+    }
+}
+
+/// Retry a failed request without its vocabulary, or return the original
+/// failure.
+fn retry_without_vocabulary<T, E, F>(
+    tokens: &[String],
+    status: Option<u16>,
+    message: &str,
+    original_error: E,
+    attempt: &mut F,
+) -> MistralSttAttemptOutcome<T, E>
+where
+    F: FnMut(&[String]) -> Result<T, (Option<u16>, String, E)>,
+{
+    let may_be_refused =
+        !tokens.is_empty() && may_be_mistral_context_bias_rejection(status, message);
+    if !may_be_refused {
+        return MistralSttAttemptOutcome::Failed(original_error);
+    }
+    match attempt(&[]) {
+        Ok(value) => MistralSttAttemptOutcome::Transcribed {
+            value,
+            active_bias_terms: 0,
+            earned_vocabulary_rejection_warning: true,
+        },
+        Err(_) => MistralSttAttemptOutcome::Failed(original_error),
+    }
+}
+
 /// TinyASR's canonical language code for a language as a user or an OS writes it.
 ///
 /// Accepts `pt-BR`, `zh_TW`, `no`, `iw`, and the Chinese script names; returns
@@ -3355,7 +3645,8 @@ impl SttProvider for OpenAiSttProvider {
         request.validate()?;
         let trimmed = trim_request_for_cloud_stt(request);
         let upload = trimmed.as_ref().unwrap_or(request);
-        let (content_type, body) = build_multipart(upload)?;
+        let served_model = resolved_model_for_endpoint(upload.model.as_deref(), &self.endpoint);
+        let (content_type, body) = build_multipart(upload, &served_model)?;
         let (endpoint, client) =
             build_pinned_client(self.endpoint.as_str(), self.allow_loopback, STT_TIMEOUT).await?;
         let response = client
@@ -3494,18 +3785,16 @@ fn trim_request_for_cloud_stt(request: &SttRequest) -> Option<SttRequest> {
 }
 
 /// Build a bounded `multipart/form-data` body for the OpenAI transcription API.
-fn build_multipart(request: &SttRequest) -> HermesResult<(String, Vec<u8>)> {
+///
+/// `served_model` is the vendor-resolved model the endpoint will run, so the
+/// `model` part and the language parts both describe the request the vendor
+/// actually serves.
+fn build_multipart(request: &SttRequest, served_model: &str) -> HermesResult<(String, Vec<u8>)> {
     let boundary = format!("hermes-boundary-{}", Uuid::new_v4().simple());
     let mut body = Vec::with_capacity(request.audio.len().saturating_add(1_024));
-    push_form_field(
-        &mut body,
-        &boundary,
-        "model",
-        request.model.as_deref().unwrap_or(OPENAI_DEFAULT_MODEL),
-    );
+    push_form_field(&mut body, &boundary, "model", served_model);
     if let Some(language) = request.language.as_deref() {
-        let model = request.model.as_deref().unwrap_or(OPENAI_DEFAULT_MODEL);
-        for (name, value) in &openai_language_fields(model, language) {
+        for (name, value) in &openai_language_fields(served_model, language) {
             match value {
                 // The OpenAI list-taking transcription models read one form
                 // part per language code. A JSON array in a single part is
@@ -3957,7 +4246,8 @@ mod tests {
         let mut request = SttRequest::new(wav, AudioFormat::Wav);
         request.model = Some("gpt-transcribe".to_owned());
         request.language = Some(" en, ko, ".to_owned());
-        let (_, body) = build_multipart(&request).unwrap();
+        let (_, body) = build_multipart(&request, "gpt-transcribe").unwrap();
+        assert_eq!(multipart_text_fields(&body, "model"), ["gpt-transcribe"]);
         let languages = multipart_text_fields(&body, "languages");
         assert_eq!(languages, ["en", "ko"]);
         assert_eq!(languages.len(), 2);
@@ -3968,9 +4258,95 @@ mod tests {
         // A model that takes one code gets one singular field, not a list.
         request.model = Some("whisper-1".to_owned());
         request.language = Some(" eng ".to_owned());
-        let (_, body) = build_multipart(&request).unwrap();
+        let (_, body) = build_multipart(&request, "whisper-1").unwrap();
+        assert_eq!(multipart_text_fields(&body, "model"), ["whisper-1"]);
         assert_eq!(multipart_text_fields(&body, "language"), ["en"]);
         assert_eq!(multipart_text_fields(&body, "languages").len(), 0);
+    }
+
+    #[test]
+    fn openai_stt_endpoints_resolve_the_vendor_served_model() {
+        let groq = Url::parse("https://api.groq.com/openai/v1/audio/transcriptions").unwrap();
+        assert_eq!(resolved_model_for_endpoint(None, &groq), GROQ_DEFAULT_MODEL);
+        // Groq cannot serve an OpenAI-only name.
+        assert_eq!(
+            resolved_model_for_endpoint(Some("whisper-1"), &groq),
+            GROQ_DEFAULT_MODEL
+        );
+        assert_eq!(
+            resolved_model_for_endpoint(Some("whisper-large-v3"), &groq),
+            "whisper-large-v3"
+        );
+        let openai = Url::parse("https://api.openai.com/v1/audio/transcriptions").unwrap();
+        assert_eq!(
+            resolved_model_for_endpoint(None, &openai),
+            OPENAI_DEFAULT_MODEL
+        );
+        assert_eq!(
+            resolved_model_for_endpoint(Some("whisper-large-v3"), &openai),
+            OPENAI_DEFAULT_MODEL
+        );
+        // A custom OpenAI-compatible host keeps whatever it is configured with.
+        let custom = Url::parse("http://127.0.0.1:9/v1/audio/transcriptions").unwrap();
+        assert_eq!(
+            resolved_model_for_endpoint(Some("sensevoice-small"), &custom),
+            "sensevoice-small"
+        );
+        assert_eq!(
+            resolved_model_for_endpoint(None, &custom),
+            OPENAI_DEFAULT_MODEL
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_stt_sends_the_resolved_model_on_the_live_provider() {
+        use std::sync::Arc;
+        use std::sync::Mutex as StdMutex;
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let bodies = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+        let handler_bodies = Arc::clone(&bodies);
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |body: axum::body::Bytes| {
+                let bodies = Arc::clone(&handler_bodies);
+                async move {
+                    if let Ok(mut bodies) = bodies.lock() {
+                        bodies.push(body.to_vec());
+                    }
+                    axum::Json(serde_json::json!({"text": "ok"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider =
+            OpenAiSttProvider::new_with_loopback("stt-loopback-key", &format!("http://{address}"))
+                .unwrap();
+        provider
+            .transcribe(&SttRequest::new(b"audio".to_vec(), AudioFormat::Wav))
+            .await
+            .unwrap();
+        let mut configured = SttRequest::new(b"audio".to_vec(), AudioFormat::Wav);
+        configured.model = Some("sensevoice-small".to_owned());
+        provider.transcribe(&configured).await.unwrap();
+        handle.abort();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            multipart_text_fields(&bodies[0], "model"),
+            [OPENAI_DEFAULT_MODEL]
+        );
+        assert_eq!(
+            multipart_text_fields(&bodies[1], "model"),
+            ["sensevoice-small"]
+        );
     }
 
     #[test]
@@ -5431,5 +5807,389 @@ fi
             !installed.get(),
             "a pinned but missing override must not fetch anything"
         );
+    }
+
+    fn words(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    #[test]
+    fn openai_itself_is_served_a_model_openai_serves() {
+        for base_url in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("https://api.openai.com/v1"),
+            Some("api.openai.com"),
+            Some("https://eu.api.openai.com/v1"),
+        ] {
+            assert_eq!(
+                resolve_served_stt_model("openai", "whisper-large-v3", base_url, false),
+                "whisper-1",
+                "{base_url:?}"
+            );
+            assert_eq!(
+                resolve_served_stt_model("openai", "distil-whisper-large-v3-en", base_url, false),
+                "whisper-1",
+                "{base_url:?}"
+            );
+            assert_eq!(
+                resolve_served_stt_model("openai", "gpt-4o-mini-transcribe", base_url, false),
+                "gpt-4o-mini-transcribe",
+                "{base_url:?}"
+            );
+        }
+        // The Nous gateway passes the speech on to OpenAI.
+        assert_eq!(
+            resolve_served_stt_model(
+                "openai",
+                "whisper-large-v3",
+                Some("https://gateway.example.invalid/openai-audio/v1"),
+                true
+            ),
+            "whisper-1"
+        );
+    }
+
+    #[test]
+    fn a_self_hosted_openai_compatible_server_serves_the_name_it_is_given() {
+        for self_hosted in [
+            "http://127.0.0.1:8000/v1",
+            "https://speech.example.invalid/v1",
+        ] {
+            assert_eq!(
+                resolve_served_stt_model("openai", "whisper-large-v3", Some(self_hosted), false),
+                "whisper-large-v3",
+                "{self_hosted}"
+            );
+            assert_eq!(
+                resolve_served_stt_model(
+                    "openai",
+                    "distil-whisper-large-v3-en",
+                    Some(self_hosted),
+                    false
+                ),
+                "distil-whisper-large-v3-en",
+                "{self_hosted}"
+            );
+        }
+        // A host that merely looks like OpenAI's is somebody else's server.
+        for lookalike in [
+            "https://api.openai.com.evil.example/v1",
+            "https://evil.example/api.openai.com/v1",
+            "https://notapi.openai.com/v1",
+        ] {
+            assert_eq!(
+                resolve_served_stt_model("openai", "whisper-large-v3", Some(lookalike), false),
+                "whisper-large-v3",
+                "{lookalike}"
+            );
+        }
+    }
+
+    #[test]
+    fn groq_is_served_a_model_groq_serves_even_behind_a_proxy() {
+        for base_url in [
+            None,
+            Some("https://api.groq.com/openai/v1"),
+            Some("https://proxy.example.invalid/v1"),
+        ] {
+            for foreign in [
+                "whisper-1",
+                "gpt-4o-mini-transcribe",
+                "gpt-4o-transcribe",
+                "gpt-4o-transcribe-diarize",
+                "gpt-transcribe",
+                "distil-whisper-large-v3-en",
+            ] {
+                assert_eq!(
+                    resolve_served_stt_model("groq", foreign, base_url, false),
+                    "whisper-large-v3-turbo",
+                    "{foreign} {base_url:?}"
+                );
+            }
+            // The models Groq serves stay.
+            assert_eq!(
+                resolve_served_stt_model("groq", "whisper-large-v3", base_url, false),
+                "whisper-large-v3",
+                "{base_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_provider_and_an_unset_model_are_served_as_configured() {
+        let deepinfra = Some("https://api.deepinfra.example.invalid/v1");
+        // Another provider is never second-guessed, gateway or not.
+        assert_eq!(
+            resolve_served_stt_model("deepinfra", "whisper-large-v3", deepinfra, true),
+            "whisper-large-v3"
+        );
+        assert_eq!(
+            resolve_served_stt_model("mistral", "whisper-1", None, false),
+            "whisper-1"
+        );
+        assert_eq!(
+            resolve_served_stt_model("deepinfra", "distil-whisper-large-v3-en", None, false),
+            "distil-whisper-large-v3-en"
+        );
+        // A model that was not configured is the vendor's own default.
+        assert_eq!(
+            resolve_served_stt_model("groq", "  ", None, false),
+            "whisper-large-v3-turbo"
+        );
+        assert_eq!(
+            resolve_served_stt_model("openai", "", Some("http://127.0.0.1:8000/v1"), false),
+            "whisper-1"
+        );
+        assert_eq!(resolve_served_stt_model("deepinfra", " ", None, false), "");
+        // Names are matched without regard to case or surrounding space.
+        assert_eq!(
+            resolve_served_stt_model("groq", " Whisper-1 ", None, false),
+            "whisper-large-v3-turbo"
+        );
+        assert_eq!(
+            resolve_served_stt_model(
+                " OpenAI ",
+                " Whisper-Large-V3-Turbo ",
+                Some("https://api.openai.com/v1"),
+                false
+            ),
+            "whisper-1"
+        );
+    }
+
+    #[test]
+    fn a_mistral_vocabulary_is_split_into_single_tokens() {
+        let configured = words(&["Le Jockey Tricolore", "Soundboks", "Paris,France"]);
+        let resolved = resolve_mistral_context_bias(Some(&configured), None);
+        assert_eq!(
+            resolved.tokens,
+            words(&["Le", "Jockey", "Tricolore", "Soundboks", "Paris", "France"])
+        );
+        assert_eq!(
+            resolved.split_multi_token_entries,
+            words(&["Le Jockey Tricolore", "Paris,France"])
+        );
+    }
+
+    #[test]
+    fn a_split_vocabulary_entry_is_reported_once_in_the_order_written() {
+        let configured = words(&[
+            "Paris,France",
+            "Le\u{3000}Jockey",
+            "Paris,France",
+            "Le Jockey",
+            "Soundboks",
+            ",,",
+            " ",
+        ]);
+        let resolved = resolve_mistral_context_bias(Some(&configured), None);
+        // Every token is kept, a repeated one too, and a comma or any kind of
+        // whitespace splits an entry.
+        assert_eq!(
+            resolved.tokens,
+            words(&[
+                "Paris",
+                "France",
+                "Le",
+                "Jockey",
+                "Paris",
+                "France",
+                "Le",
+                "Jockey",
+                "Soundboks",
+            ])
+        );
+        assert_eq!(
+            resolved.split_multi_token_entries,
+            words(&["Paris,France", "Le\u{3000}Jockey", "Le Jockey"])
+        );
+    }
+
+    #[test]
+    fn the_mistral_section_wins_over_the_shared_stt_section() {
+        let global = words(&["LJT"]);
+        let mistral = words(&["Soundboks"]);
+        let resolved = resolve_mistral_context_bias(Some(&mistral), Some(&global));
+        assert_eq!(resolved.tokens, ["Soundboks"]);
+        assert_eq!(resolved.split_multi_token_entries, Vec::<String>::new());
+        // The shared list is used when the mistral one is absent or names
+        // nothing.
+        let shared = resolve_mistral_context_bias(None, Some(&global));
+        assert_eq!(shared.tokens, ["LJT"]);
+        let blank = words(&[" , ", ""]);
+        assert_eq!(
+            resolve_mistral_context_bias(Some(&blank), Some(&global)).tokens,
+            ["LJT"]
+        );
+        let empty: [String; 0] = [];
+        assert_eq!(
+            resolve_mistral_context_bias(Some(&empty), Some(&global)).tokens,
+            ["LJT"]
+        );
+        assert_eq!(
+            resolve_mistral_context_bias(Some(&empty), None),
+            ResolvedMistralContextBias {
+                tokens: Vec::new(),
+                split_multi_token_entries: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_bad_request_or_a_named_vocabulary_is_worth_a_retry() {
+        for (status, message) in [
+            (Some(400_u16), ""),
+            (None, "{\"message\": \"Context bias rejected\"}"),
+            (None, "the Context_Bias field is too long"),
+            (None, "API error occurred: Status 400."),
+        ] {
+            assert!(
+                may_be_mistral_context_bias_rejection(status, message),
+                "{message}"
+            );
+        }
+        for (status, message) in [
+            (Some(500_u16), "internal error"),
+            (Some(502_u16), "bad gateway"),
+            (Some(503_u16), "upstream down"),
+            (Some(401_u16), "unauthorized"),
+            (Some(404_u16), "not found"),
+            (None, "request timed out"),
+            (None, "connection reset by peer"),
+            (None, "API error occurred: Status 404."),
+        ] {
+            assert!(
+                !may_be_mistral_context_bias_rejection(status, message),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vocabulary_the_api_accepts_is_sent_once() {
+        let calls = std::cell::Cell::new(0_u32);
+        let outcome = run_mistral_stt_with_bias_fallback::<String, &str, _>(
+            &words(&["Soundboks", "Connemara"]),
+            |bias| {
+                calls.set(calls.get() + 1);
+                assert_eq!(bias.len(), 2);
+                Ok("bonjour".to_owned())
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            outcome,
+            MistralSttAttemptOutcome::Transcribed {
+                value: "bonjour".to_owned(),
+                active_bias_terms: 2,
+                earned_vocabulary_rejection_warning: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_split_vocabulary_reaches_the_request_as_its_tokens() {
+        let resolved =
+            resolve_mistral_context_bias(Some(&words(&["Le Jockey Tricolore", "Soundboks"])), None);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let outcome =
+            run_mistral_stt_with_bias_fallback::<String, &str, _>(&resolved.tokens, |bias| {
+                sent.borrow_mut().push(bias.to_vec());
+                Ok("bonjour".to_owned())
+            });
+        assert_eq!(
+            *sent.borrow(),
+            vec![words(&["Le", "Jockey", "Tricolore", "Soundboks"])]
+        );
+        assert_eq!(
+            outcome,
+            MistralSttAttemptOutcome::Transcribed {
+                value: "bonjour".to_owned(),
+                active_bias_terms: 4,
+                earned_vocabulary_rejection_warning: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_refused_vocabulary_costs_a_retry_not_the_transcription() {
+        let tokens = words(&["Soundboks"]);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let outcome = run_mistral_stt_with_bias_fallback::<String, &str, _>(&tokens, |bias| {
+            attempts.borrow_mut().push(bias.to_vec());
+            if bias.is_empty() {
+                Ok("bonjour".to_owned())
+            } else {
+                let refused = "API error occurred: Status 400. Body: {\"message\": \"Context bias rejected\"}";
+                Err((Some(400_u16), refused.to_owned(), "context bias rejected"))
+            }
+        });
+        // The retry carried no vocabulary, and its success is what earns the
+        // warning about the configured vocabulary.
+        assert_eq!(
+            *attempts.borrow(),
+            vec![tokens.clone(), Vec::<String>::new()]
+        );
+        assert_eq!(
+            outcome,
+            MistralSttAttemptOutcome::Transcribed {
+                value: "bonjour".to_owned(),
+                active_bias_terms: 0,
+                earned_vocabulary_rejection_warning: true,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unrelated_failure_is_not_blamed_on_the_vocabulary() {
+        let calls = std::cell::Cell::new(0_u32);
+        let outcome =
+            run_mistral_stt_with_bias_fallback::<String, &str, _>(&words(&["Soundboks"]), |bias| {
+                calls.set(calls.get() + 1);
+                let cause = if bias.is_empty() {
+                    "the retry failed too"
+                } else {
+                    "unknown model 'm'"
+                };
+                Err((
+                    Some(400_u16),
+                    "API error occurred: Status 400. Body: unknown model".to_owned(),
+                    cause,
+                ))
+            });
+        // A 400 still buys the retry, but with nothing to show that the
+        // vocabulary is at fault, the first request's error is the one reported.
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            outcome,
+            MistralSttAttemptOutcome::Failed("unknown model 'm'")
+        );
+    }
+
+    #[test]
+    fn an_outage_is_neither_retried_nor_blamed_on_the_vocabulary() {
+        let calls = std::cell::Cell::new(0_u32);
+        let outcome =
+            run_mistral_stt_with_bias_fallback::<String, &str, _>(&words(&["LJT"]), |bias| {
+                calls.set(calls.get() + 1);
+                assert_eq!(bias.len(), 1);
+                Err((
+                    Some(503_u16),
+                    "API error occurred: Status 503. Body: upstream down".to_owned(),
+                    "upstream down",
+                ))
+            });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(outcome, MistralSttAttemptOutcome::Failed("upstream down"));
+        // Without a vocabulary there is nothing a retry could drop.
+        let blank_calls = std::cell::Cell::new(0_u32);
+        let blank = run_mistral_stt_with_bias_fallback::<String, &str, _>(&[], |_bias| {
+            blank_calls.set(blank_calls.get() + 1);
+            Err((Some(400_u16), "Status 400".to_owned(), "bad request"))
+        });
+        assert_eq!(blank_calls.get(), 1);
+        assert_eq!(blank, MistralSttAttemptOutcome::Failed("bad request"));
     }
 }

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use hermes_core::{Message, Role, SessionId};
 use hermes_providers::types::ChatRequest;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
+use url::Url;
 
 use crate::compaction::{CompactionSpan, RouteCompactionPlan};
 use crate::compressor::CompressionOutcome;
@@ -35,6 +37,162 @@ pub(crate) const MAX_PREPARED_COMPACTION_SESSIONS: usize = 64;
 
 /// Idle lifetime of per-session prepared-compaction state.
 pub(crate) const PREPARED_SESSION_TTL: Duration = Duration::from_mins(30);
+
+/// Whether a chat route uses one local GPU for its model requests.
+///
+/// A non-empty hosted base URL takes precedence over local-sounding provider
+/// aliases. With no alias, conventional local inference ports identify a route.
+#[must_use]
+pub fn endpoint_is_local_single_gpu(
+    provider: &str,
+    base_url: &str,
+    requested_provider: &str,
+) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    let requested_provider = requested_provider.trim().to_ascii_lowercase();
+    let base_url = base_url.trim();
+    let local_endpoint = if base_url.is_empty() {
+        None
+    } else {
+        let Some(endpoint) = parse_local_endpoint(base_url) else {
+            return false;
+        };
+        Some(endpoint)
+    };
+
+    if is_local_single_gpu_provider(&provider) || is_local_single_gpu_provider(&requested_provider)
+    {
+        return true;
+    }
+    let Some((host, port)) = local_endpoint else {
+        return false;
+    };
+    if port == Some(11_434) {
+        return true;
+    }
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+        && matches!(port, Some(1_234 | 8_080 | 9_931 | 18_434))
+}
+
+fn is_local_single_gpu_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "ollama"
+            | "ollama-launch"
+            | "lmstudio"
+            | "lm-studio"
+            | "lm_studio"
+            | "llamacpp"
+            | "llama-cpp"
+            | "llama.cpp"
+            | "llama_cpp"
+    )
+}
+
+fn parse_local_endpoint(base_url: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Local provider settings are often written scheme-less (`host:port`,
+    // `host:port/v1`); assume HTTP instead of dropping the whole endpoint.
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url = Url::parse(&candidate).ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
+    if !is_local_endpoint_host(host) {
+        return None;
+    }
+    Some((host.to_owned(), url.port()))
+}
+
+/// Whether `host` names a local, LAN, or container-network destination.
+///
+/// Loopback, private, link-local, unspecified, and Tailscale CGNAT addresses
+/// are local, as are IPv6 unique-local and link-local ranges, unqualified
+/// single-label container names, and the `.local`, `.lan`, `.internal`, and
+/// `.localhost` TLDs (which include `host.docker.internal`).
+fn is_local_endpoint_host(host: &str) -> bool {
+    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "::") {
+        return true;
+    }
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        let octets = address.octets();
+        return address.is_private()
+            || address.is_loopback()
+            || address.is_link_local()
+            || address.is_unspecified()
+            // Tailscale hands out CGNAT addresses from 100.64.0.0/10.
+            || (octets[0] == 100 && (64..=127).contains(&octets[1]));
+    }
+    if let Ok(address) = host.parse::<Ipv6Addr>() {
+        let segments = address.segments();
+        return address.is_loopback()
+            || address.is_unspecified()
+            // Unique-local (fc00::/7) and link-local (fe80::/10) ranges.
+            || (segments[0] & 0xfe00) == 0xfc00
+            || (segments[0] & 0xffc0) == 0xfe80;
+    }
+    if !host.is_empty() && !host.contains('.') && !host.contains(':') {
+        return true;
+    }
+    host.rsplit_once('.').is_some_and(|(_, tld)| {
+        ["local", "lan", "internal", "localhost"]
+            .iter()
+            .copied()
+            .any(|known| tld.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Whether summary generation shares the chat route's local GPU.
+#[must_use]
+pub fn summary_shares_local_gpu(
+    chat_provider: &str,
+    chat_base_url: &str,
+    chat_requested_provider: &str,
+    summary_provider: &str,
+    summary_base_url: &str,
+) -> bool {
+    if !endpoint_is_local_single_gpu(chat_provider, chat_base_url, chat_requested_provider) {
+        return false;
+    }
+    if summary_base_url.trim().is_empty()
+        && matches!(
+            summary_provider.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "main" | "custom"
+        )
+    {
+        return true;
+    }
+    endpoint_is_local_single_gpu(summary_provider, summary_base_url, "")
+}
+
+/// Whether a speculative prepared pass must wait until the tool batch ends.
+#[must_use]
+pub fn should_defer_mid_turn_prepared_pass(
+    origin: &str,
+    chat_provider: &str,
+    chat_base_url: &str,
+    chat_requested_provider: &str,
+    summary_provider: &str,
+    summary_base_url: &str,
+) -> bool {
+    origin.trim() == "tool-batch"
+        && summary_shares_local_gpu(
+            chat_provider,
+            chat_base_url,
+            chat_requested_provider,
+            summary_provider,
+            summary_base_url,
+        )
+}
 
 /// One configured fallback route whose output cap can apply after failover.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1343,6 +1501,211 @@ mod tests {
             "fallback-model",
         )];
         inputs
+    }
+
+    #[test]
+    fn local_single_gpu_provider_aliases_cover_ollama_lm_studio_and_llama_cpp() {
+        for provider in [
+            "ollama",
+            "ollama-launch",
+            "lmstudio",
+            "lm-studio",
+            "lm_studio",
+            "llamacpp",
+            "llama-cpp",
+            "llama.cpp",
+            "llama_cpp",
+        ] {
+            assert!(endpoint_is_local_single_gpu(provider, "", ""), "{provider}");
+            assert!(
+                endpoint_is_local_single_gpu("", "", provider),
+                "requested provider {provider}"
+            );
+        }
+        assert!(endpoint_is_local_single_gpu(
+            " OLLAMA ",
+            " http://localhost:11434 ",
+            ""
+        ));
+        assert!(!endpoint_is_local_single_gpu("openai", "", ""));
+    }
+
+    #[test]
+    fn local_single_gpu_urls_cover_private_lans_and_conventional_ports() {
+        for base_url in [
+            "http://127.0.0.1:11434",
+            "http://localhost:1234",
+            "http://[::1]:8080",
+            "http://localhost:9931",
+            "http://127.0.0.1:18434",
+            "http://0.0.0.0:11434",
+            "http://10.0.0.8:11434",
+            "http://172.16.0.2:11434",
+            "http://172.31.255.255:11434",
+            "http://192.168.1.2:11434",
+            "http://gpu.local:11434",
+            "http://inference.lan:11434",
+        ] {
+            assert!(
+                endpoint_is_local_single_gpu("custom", base_url, ""),
+                "{base_url}"
+            );
+        }
+        for base_url in [
+            "http://10.0.0.8:1234",
+            "http://172.15.0.1:11434",
+            "http://172.32.0.1:11434",
+            "http://localhost:9000",
+        ] {
+            assert!(
+                !endpoint_is_local_single_gpu("custom", base_url, ""),
+                "{base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_endpoint_detection_accepts_schemeless_cgnat_ula_and_lan_names() {
+        // Scheme-less `host:port` and `host:port/v1` settings parse as HTTP.
+        for base_url in [
+            "127.0.0.1:11434",
+            "127.0.0.1:11434/v1",
+            "host.docker.internal:8000",
+            "100.100.1.2:11434",
+            "[fd00::1]:11434",
+            "inference:8080",
+            "gpu.internal:8000",
+            "router.localhost:9000",
+        ] {
+            assert!(parse_local_endpoint(base_url).is_some(), "{base_url}");
+        }
+        // Public endpoints stay remote, scheme-less or not.
+        for base_url in [
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "api.openai.com",
+            "openrouter.ai/api/v1",
+        ] {
+            assert!(parse_local_endpoint(base_url).is_none(), "{base_url}");
+            assert!(
+                !endpoint_is_local_single_gpu("custom", base_url, ""),
+                "{base_url}"
+            );
+        }
+        // Tailscale CGNAT and IPv6 ULA endpoints are shared-GPU routes on the
+        // conventional local port. A container/LAN name on another port is a
+        // local endpoint, but not one this heuristic calls a single shared GPU.
+        assert!(endpoint_is_local_single_gpu(
+            "custom",
+            "100.100.1.2:11434",
+            ""
+        ));
+        assert!(endpoint_is_local_single_gpu(
+            "custom",
+            "[fd00::1]:11434",
+            ""
+        ));
+        assert!(!endpoint_is_local_single_gpu(
+            "custom",
+            "host.docker.internal:8000",
+            ""
+        ));
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.5.5.5",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "10.1.2.3",
+            "172.16.4.5",
+            "192.168.0.9",
+            "169.254.10.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd00::1",
+            "fe80::1",
+            "inference",
+            "host.docker.internal",
+            "gpu.internal",
+            "nas.lan",
+            "box.local",
+        ] {
+            assert!(is_local_endpoint_host(host), "{host}");
+        }
+        for host in [
+            "api.openai.com",
+            "openrouter.ai",
+            "100.63.0.1",
+            "100.128.0.1",
+            "8.8.8.8",
+            "172.15.0.1",
+            "",
+        ] {
+            assert!(!is_local_endpoint_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn hosted_base_urls_override_local_sounding_provider_names() {
+        for base_url in ["https://ollama.com", "https://api.openai.com"] {
+            assert!(!endpoint_is_local_single_gpu("ollama", base_url, ""));
+            assert!(!endpoint_is_local_single_gpu("", base_url, "lm-studio"));
+        }
+    }
+
+    #[test]
+    fn local_summary_inherits_chat_unless_an_auxiliary_route_uses_cloud() {
+        for summary_provider in ["", "auto", "main", "custom", " AUTO "] {
+            assert!(
+                summary_shares_local_gpu("ollama", "", "", summary_provider, ""),
+                "{summary_provider}"
+            );
+        }
+        assert!(summary_shares_local_gpu(
+            "custom",
+            "http://localhost:1234",
+            "",
+            "ollama",
+            "http://localhost:11434"
+        ));
+        assert!(!summary_shares_local_gpu(
+            "ollama",
+            "",
+            "",
+            "openrouter",
+            "https://openrouter.ai/api/v1"
+        ));
+        assert!(!summary_shares_local_gpu(
+            "openai",
+            "https://api.openai.com",
+            "",
+            "ollama",
+            ""
+        ));
+    }
+
+    #[test]
+    fn only_tool_batch_prepared_passes_defer_for_a_shared_local_gpu() {
+        assert!(should_defer_mid_turn_prepared_pass(
+            " tool-batch ",
+            "ollama",
+            "",
+            "",
+            "auto",
+            ""
+        ));
+        assert!(!should_defer_mid_turn_prepared_pass(
+            "turn-end", "ollama", "", "", "auto", ""
+        ));
+        assert!(!should_defer_mid_turn_prepared_pass(
+            "tool-batch",
+            "ollama",
+            "",
+            "",
+            "openrouter",
+            "https://openrouter.ai/api/v1"
+        ));
     }
 
     #[test]

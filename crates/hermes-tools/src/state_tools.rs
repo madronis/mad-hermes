@@ -2684,7 +2684,11 @@ impl Tool for ClarifyTool {
         json!({
             "type": "object",
             "properties": {
-                "question": {"type": "string", "maxLength": MAX_CLARIFY_QUESTION_BYTES},
+                "question": {
+                    "type": "string",
+                    "maxLength": MAX_CLARIFY_QUESTION_BYTES,
+                    "description": "Self-contained: briefly state any findings or plan the user needs to answer. Never refer to text above: they may not see it."
+                },
                 "options": {"type": "array", "maxItems": MAX_STRING_ARRAY_ITEMS, "items": {"type": "string", "maxLength": MAX_STRING_ARRAY_ITEM_BYTES}},
                 "context": {"type": "string", "maxLength": MAX_CLARIFY_CONTEXT_BYTES}
             },
@@ -4336,6 +4340,15 @@ mod state_tool_security_tests {
             assert_eq!(Redactor::redact_text(input, Some(&scope)), after_removal);
             assert_eq!(mask.full_scans, 2);
         }
+    }
+
+    #[test]
+    fn clarify_question_schema_requires_self_contained_wording() {
+        let schema = ClarifyTool::new().parameters_schema();
+        let description = schema["properties"]["question"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(description.contains("Self-contained:"));
     }
 
     #[tokio::test]

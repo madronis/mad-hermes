@@ -1450,6 +1450,145 @@ pub const INSTALL_RECORD_FILES: [&str; 3] = [
     "pm-runtime/selected.json",
 ];
 
+/// Parse the generation named by `pm-runtime/selected.json`.
+///
+/// The generation must be exactly `generations/<name>` with two non-empty
+/// segments. `.` and `..` names, backslashes, and NUL bytes are rejected before
+/// any path normalization can escape the runtime directory.
+#[must_use]
+pub fn parse_pm_runtime_selection_generation(record: &serde_json::Value) -> Option<String> {
+    let generation = record.as_object()?.get("generation")?.as_str()?;
+    if generation.contains('\\') || generation.contains('\0') {
+        return None;
+    }
+    let mut segments = generation.split('/');
+    let first = segments.next()?;
+    let name = segments.next()?;
+    if first != "generations"
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || segments.next().is_some()
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Result of reading one `pm-runtime/selected.json` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PmRuntimeSelectionRead {
+    /// No selection record exists because the installation is fresh.
+    FreshInstall,
+    /// The record is valid, with an optional selected generation.
+    Selected(Option<String>),
+    /// The record exists but is unreadable or malformed.
+    InvalidSelection(String),
+    /// The record exists but cannot be read by this process.
+    PermissionDenied(String),
+}
+
+/// Read and validate `root/selected.json` for a `pm-runtime` directory.
+///
+/// A leading UTF-8 BOM is ignored. Missing records report
+/// [`PmRuntimeSelectionRead::FreshInstall`], permission failures stay distinct,
+/// and every corrupt record fails closed as
+/// [`PmRuntimeSelectionRead::InvalidSelection`].
+#[must_use]
+pub fn read_pm_runtime_selection(root: &Path) -> PmRuntimeSelectionRead {
+    let path = root.join("selected.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return PmRuntimeSelectionRead::FreshInstall;
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return PmRuntimeSelectionRead::PermissionDenied(format!(
+                "failed to read {}: {error}",
+                path.display()
+            ));
+        }
+        Err(error) => {
+            return PmRuntimeSelectionRead::InvalidSelection(format!(
+                "failed to read {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
+        Err(error) => {
+            return PmRuntimeSelectionRead::InvalidSelection(format!(
+                "{} is not valid UTF-8: {error}",
+                path.display()
+            ));
+        }
+    };
+    let value = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value,
+        Err(error) => {
+            return PmRuntimeSelectionRead::InvalidSelection(format!(
+                "{} is not valid JSON: {error}",
+                path.display()
+            ));
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return PmRuntimeSelectionRead::InvalidSelection(format!(
+            "{} must contain a JSON object",
+            path.display()
+        ));
+    };
+    if object.is_empty() {
+        return PmRuntimeSelectionRead::Selected(None);
+    }
+    parse_pm_runtime_selection_generation(&value).map_or_else(
+        || {
+            PmRuntimeSelectionRead::InvalidSelection(format!(
+                "{} does not name a safe generation",
+                path.display()
+            ))
+        },
+        |generation| PmRuntimeSelectionRead::Selected(Some(generation)),
+    )
+}
+
+/// List generation directories that can be pruned safely.
+///
+/// An invalid or unreadable selection record stops pruning completely. A fresh
+/// installation or an empty selection allows every real, non-symlink directory
+/// under `root/generations` to be listed. The selected generation is excluded.
+pub fn prunable_pm_runtime_generations(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let selected = match read_pm_runtime_selection(root) {
+        PmRuntimeSelectionRead::FreshInstall => None,
+        PmRuntimeSelectionRead::Selected(selected) => selected,
+        PmRuntimeSelectionRead::InvalidSelection(_)
+        | PmRuntimeSelectionRead::PermissionDenied(_) => return Ok(Vec::new()),
+    };
+    let generations_dir = root.join("generations");
+    let dir_iter = match fs::read_dir(generations_dir) {
+        Ok(dir_iter) => dir_iter,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for item in dir_iter {
+        let item = item?;
+        let file_type = item.file_type()?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        if selected.as_ref().is_some_and(|selected_name| {
+            item.file_name().as_os_str() == std::ffi::OsStr::new(selected_name.as_str())
+        }) {
+            continue;
+        }
+        paths.push(item.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 /// Return regular saved-choice files without following lookalike links.
 pub fn saved_choice_paths(state: &Path) -> io::Result<Vec<PathBuf>> {
     let mut choices = Vec::new();
@@ -2731,6 +2870,101 @@ mod tests {
         assert!(
             state_is_uninstalled_choice_remainder(&state, &checkout, "0123456789abcdef")
                 .test_value()
+        );
+    }
+
+    #[test]
+    fn pm_runtime_generation_rejects_dot_segments_and_unsafe_names() {
+        assert_eq!(
+            parse_pm_runtime_selection_generation(&json!({
+                "generation": "generations/gen-2"
+            })),
+            Some("gen-2".to_owned())
+        );
+        for generation in [
+            "generations/..",
+            "generations/.",
+            "generations/a/b",
+            "generations\\v1",
+            "../outside",
+            "generations/",
+            "/gen-1",
+            "",
+            "generations/a\0b",
+        ] {
+            assert_eq!(
+                parse_pm_runtime_selection_generation(&json!({ "generation": generation })),
+                None,
+                "{generation:?}"
+            );
+        }
+        for record in [
+            json!({}),
+            json!({"generation": 4}),
+            json!({"other": "generations/gen-1"}),
+            json!(["generations/gen-1"]),
+        ] {
+            assert_eq!(parse_pm_runtime_selection_generation(&record), None);
+        }
+    }
+
+    #[test]
+    fn pm_runtime_gc_fails_closed_and_protects_the_selected_generation() {
+        let directory = TempDir::new().test_value();
+        let runtime = directory.path().join("pm-runtime");
+        let generations = runtime.join("generations");
+        let stale_dir = generations.join("gen-1");
+        let live_dir = generations.join("gen-2");
+        fs::create_dir_all(&stale_dir).test_value();
+        fs::create_dir_all(&live_dir).test_value();
+        fs::write(generations.join("not-a-directory"), "file").test_value();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&stale_dir, generations.join("linked-gen")).test_value();
+        }
+
+        assert_eq!(
+            read_pm_runtime_selection(&runtime),
+            PmRuntimeSelectionRead::FreshInstall
+        );
+        assert_eq!(
+            prunable_pm_runtime_generations(&runtime).test_value(),
+            vec![stale_dir.clone(), live_dir.clone()]
+        );
+
+        fs::write(runtime.join("selected.json"), "{\"generation\":").test_value();
+        assert!(matches!(
+            read_pm_runtime_selection(&runtime),
+            PmRuntimeSelectionRead::InvalidSelection(_)
+        ));
+        assert_eq!(
+            prunable_pm_runtime_generations(&runtime).test_value(),
+            Vec::<std::path::PathBuf>::new()
+        );
+
+        fs::write(runtime.join("selected.json"), "{}").test_value();
+        assert_eq!(
+            read_pm_runtime_selection(&runtime),
+            PmRuntimeSelectionRead::Selected(None)
+        );
+        assert_eq!(
+            prunable_pm_runtime_generations(&runtime).test_value(),
+            vec![stale_dir.clone(), live_dir]
+        );
+
+        fs::remove_file(runtime.join("selected.json")).test_value();
+        fs::write(
+            runtime.join("selected.json"),
+            format!("\u{feff}{}", json!({"generation": "generations/gen-2"})),
+        )
+        .test_value();
+        assert_eq!(
+            read_pm_runtime_selection(&runtime),
+            PmRuntimeSelectionRead::Selected(Some("gen-2".to_owned()))
+        );
+        assert_eq!(
+            prunable_pm_runtime_generations(&runtime).test_value(),
+            vec![stale_dir]
         );
     }
 
